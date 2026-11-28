@@ -71,6 +71,9 @@ pub enum Event {
     Busy { message: String },
     TakeScreenshot,
     Error { message: String },
+    /// Something the user should know that is not an error (for example,
+    /// screenshots being reduced to fit a model); shown briefly, nothing stops.
+    Notice { message: String },
     Chunk(ChunkEvent),
     TtsDone { gen: u64 },
     SystemTtsDone,
@@ -161,6 +164,7 @@ impl Event {
             Event::Busy { message } => json!({ "type": "busy", "message": message }),
             Event::TakeScreenshot => json!({ "type": "take_screenshot" }),
             Event::Error { message } => json!({ "type": "error", "message": message }),
+            Event::Notice { message } => json!({ "type": "notice", "message": message }),
             Event::Chunk(chunk) => chunk_to_json(chunk),
             Event::TtsDone { gen } => json!({ "type": "tts_done", "gen": gen }),
             Event::SystemTtsDone => json!({ "type": "system_tts_done" }),
@@ -284,6 +288,10 @@ mod tests {
         assert_eq!(
             Event::Error { message: "No VLM configured".to_string() }.to_json(),
             serde_json::json!({ "type": "error", "message": "No VLM configured" })
+        );
+        assert_eq!(
+            Event::Notice { message: "Reduced".to_string() }.to_json(),
+            serde_json::json!({ "type": "notice", "message": "Reduced" })
         );
     }
 

@@ -40,8 +40,8 @@ pub struct ReloadTriggers {
 }
 
 /// Decides which models need reloading after `old` becomes `new`: the VLM
-/// provider, model or overrides changed, or the active provider's own API
-/// key did; the TTS voice changed; voice input was switched on or off, or its
+/// provider, model or overrides changed (so did the image detail, for a local
+/// model), or the active provider's own API key did; the TTS voice changed; voice input was switched on or off, or its
 /// model or its CPU/GPU setting changed while it is on (changing between
 /// push-to-talk and the threshold keeps the model).
 pub fn reload_triggers(old: &Config, new: &Config) -> ReloadTriggers {
@@ -57,6 +57,7 @@ pub fn reload_triggers(old: &Config, new: &Config) -> ReloadTriggers {
     let vlm = old.vlm_provider != new.vlm_provider
         || old.vlm_model != new.vlm_model
         || old.vlm_model_overrides != new.vlm_model_overrides
+        || (new.vlm_provider.as_deref() == Some("local") && old.image_detail != new.image_detail)
         || api_key_changed;
     let tts = old.tts_voice != new.tts_voice;
     let voice_on = |cfg: &Config| cfg.voice_activation != "off";
@@ -113,11 +114,15 @@ fn build_cloud_backend(cfg: &Config) -> Result<vlm_describer::Backend, String> {
 
 /// Downloads (if needed) and loads a local model. Downloading is async;
 /// loading takes seconds of CPU and disk, so it runs on a blocking thread.
-/// `gpu_layers` is how many layers go to the GPU.
+/// `gpu_layers` is how many layers go to the GPU, `image_max_tokens` the most
+/// tokens an image may take (`None`: the model's own limit), and `notice`
+/// where messages for the user go.
 async fn build_local_backend(
     entry: &CatalogueEntry,
     progress: vlm_describer::DownloadProgress,
     gpu_layers: u32,
+    image_max_tokens: Option<u32>,
+    notice: vlm_describer::Notice,
 ) -> Result<vlm_describer::Backend, String> {
     let files = entry.gguf.as_ref().ok_or_else(|| {
         format!(
@@ -130,7 +135,8 @@ async fn build_local_backend(
         .map_err(|e| e.to_string())?;
     let sampling = entry.sampling();
     let loaded = tokio::task::spawn_blocking(move || {
-        vlm_describer::LlamaCpp::new(&model, &mmproj, gpu_layers).map(|llama| llama.with_sampling(sampling))
+        vlm_describer::LlamaCpp::with_image_limit(&model, &mmproj, gpu_layers, image_max_tokens)
+            .map(|llama| llama.with_sampling(sampling).with_notice(notice))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -141,11 +147,14 @@ async fn build_local_backend(
 /// Builds the describer for `cfg`: the backend for its provider, with the
 /// catalogue entry's `response_re` (and the "Model overrides" setting merged
 /// over the entry). An old local model must be dropped before this is
-/// called, because llama.cpp's backend is global.
+/// called, because llama.cpp's backend is global. A local model's image limit
+/// is its entry's `image_max_tokens` (or the override's), else the one for
+/// the "Image detail" setting.
 pub async fn build_describer(
     cfg: &Config,
     catalogue: &Catalogue,
     progress: vlm_describer::DownloadProgress,
+    notice: vlm_describer::Notice,
     gpu_layers: u32,
 ) -> Result<vlm_describer::Describer, String> {
     let model = cfg.vlm_model.clone().ok_or_else(|| "no VLM model configured".to_string())?;
@@ -154,7 +163,10 @@ pub async fn build_describer(
         entry = entry.with_overrides(overrides);
     }
     let backend = match cfg.vlm_provider.as_deref() {
-        Some("local") => build_local_backend(&entry, progress, gpu_layers).await?,
+        Some("local") => {
+            let image_max_tokens = entry.image_max_tokens.or(crate::config::image_token_cap(&cfg.image_detail));
+            build_local_backend(&entry, progress, gpu_layers, image_max_tokens, notice).await?
+        }
         _ => build_cloud_backend(cfg)?,
     };
     let describer = vlm_describer::Describer::new(backend);
@@ -425,6 +437,21 @@ impl AppState {
         self.voice.send(Input::CycleStopped);
     }
 
+    /// Frees the vision model; called when the app exits. On macOS, `exit()`
+    /// runs ggml's Metal cleanup, which aborts the process if a model is
+    /// still loaded ("GGML_ASSERT([rsets->data count] == 0)"). Waits for an
+    /// in-flight description (it is cancelled first) for 10 seconds at most.
+    pub fn shutdown(&self) {
+        self.stop_cycle();
+        let pipeline = Arc::clone(&self.pipeline);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            pipeline.set_describer(None);
+            let _ = done.send(());
+        });
+        let _ = finished.recv_timeout(std::time::Duration::from_secs(10));
+    }
+
     /// Records that the push-to-talk key could not be registered, or clears
     /// that. An error is sent at once and again whenever the page connects
     /// (like a model that failed to load).
@@ -668,7 +695,11 @@ impl AppState {
                 this.send(Event::DownloadProgress { file: file.to_string(), downloaded, total });
             })
         };
-        match build_describer(&cfg, &self.catalogue, progress, crate::gpu::gpu_layers()).await {
+        let notice: vlm_describer::Notice = {
+            let this = Arc::clone(self);
+            Arc::new(move |message| this.send(Event::Notice { message: message.to_string() }))
+        };
+        match build_describer(&cfg, &self.catalogue, progress, notice, crate::gpu::gpu_layers()).await {
             Ok(describer) => {
                 self.set_describer_blocking(Some(describer)).await;
                 self.apply_active_promptset_to_describer();
@@ -823,6 +854,17 @@ mod tests {
     }
 
     #[test]
+    fn reload_triggers_on_image_detail_for_a_local_model_only() {
+        let local = Config { vlm_provider: Some("local".to_string()), ..Config::default() };
+        let detailed = Config { image_detail: "fast".to_string(), ..local.clone() };
+        assert_eq!(reload_triggers(&local, &detailed), ReloadTriggers { vlm: true, ..ReloadTriggers::default() });
+
+        let cloud = Config { vlm_provider: Some("gemini".to_string()), ..Config::default() };
+        let cloud_fast = Config { image_detail: "fast".to_string(), ..cloud.clone() };
+        assert_eq!(reload_triggers(&cloud, &cloud_fast), ReloadTriggers::default(), "a cloud model ignores it");
+    }
+
+    #[test]
     fn reload_triggers_on_the_active_providers_api_key_only() {
         let old = Config { vlm_provider: Some("gemini".to_string()), ..Config::default() };
         let mut new = old.clone();
@@ -934,6 +976,10 @@ mod tests {
         Arc::new(|_, _, _| {})
     }
 
+    fn no_notice() -> vlm_describer::Notice {
+        Arc::new(|_| {})
+    }
+
     #[tokio::test]
     async fn build_describer_applies_the_entrys_response_re() {
         let catalogue = Catalogue::parse("gemini:\n  - gemini-a\n").unwrap();
@@ -943,11 +989,11 @@ mod tests {
             vlm_model_overrides: Some(r#"{"response_re": "(unclosed"}"#.to_string()),
             ..Config::default()
         };
-        let error = build_describer(&cfg, &catalogue, no_progress(), 0).await.err().expect("a bad response_re should fail the build");
+        let error = build_describer(&cfg, &catalogue, no_progress(), no_notice(), 0).await.err().expect("a bad response_re should fail the build");
         assert!(error.contains("response_re"), "{error}");
 
         let cfg = Config { vlm_model_overrides: Some(r#"{"response_re": "(.*)"}"#.to_string()), ..cfg };
-        assert!(build_describer(&cfg, &catalogue, no_progress(), 0).await.is_ok());
+        assert!(build_describer(&cfg, &catalogue, no_progress(), no_notice(), 0).await.is_ok());
     }
 
     #[tokio::test]
@@ -958,7 +1004,7 @@ mod tests {
             vlm_model: Some("my/model".to_string()),
             ..Config::default()
         };
-        let error = build_describer(&cfg, &catalogue, no_progress(), 0).await.err().expect("a model without files should fail the build");
+        let error = build_describer(&cfg, &catalogue, no_progress(), no_notice(), 0).await.err().expect("a model without files should fail the build");
         assert!(error.contains("my/model") && error.contains("gguf_repo"), "{error}");
     }
 
@@ -984,12 +1030,20 @@ mod tests {
 model runs on: {:?}", vlm_describer::preferred_gpu(&devices));
         let gpu_layers = std::env::var("GPU_LAYERS").map_or_else(|_| crate::gpu::gpu_layers(), |v| v.parse().expect("GPU_LAYERS"));
         let catalogue = Catalogue::parse(include_str!("../vlm_models.yaml")).unwrap();
-        let cfg = Config { vlm_provider: Some("local".to_string()), vlm_model: Some(model.clone()), ..Config::default() };
+        // `IMAGE_DETAIL`: fast, balanced, detailed or model_default (the default).
+        let image_detail = std::env::var("IMAGE_DETAIL").unwrap_or_else(|_| "model_default".to_string());
+        let cfg = Config {
+            vlm_provider: Some("local".to_string()),
+            vlm_model: Some(model.clone()),
+            image_detail,
+            ..Config::default()
+        };
         let progress: vlm_describer::DownloadProgress =
             Arc::new(|file, done, total| eprintln!("downloading {file}: {done}/{total}"));
+        let notice: vlm_describer::Notice = Arc::new(|message| println!("notice: {message}"));
 
         let start = std::time::Instant::now();
-        let mut describer = build_describer(&cfg, &catalogue, progress, gpu_layers).await.expect("load the model");
+        let mut describer = build_describer(&cfg, &catalogue, progress, notice, gpu_layers).await.expect("load the model");
         println!("{model}: loaded in {:.1}s with {gpu_layers} GPU layers", start.elapsed().as_secs_f64());
         describer.prompts = describer.prompts.with_tags(&["joy", "surprised", "sad"]);
         describer.max_history_size = 3;

@@ -24,6 +24,8 @@ const vlmModelCombo          = document.getElementById("vlm-model-combo");
 const vlmModelDropdown       = document.getElementById("vlm-model-dropdown");
 const vlmModelOverridesInput = document.getElementById("cfg-vlm-model-overrides");
 const vlmOverridesDetails    = document.getElementById("vlm-overrides-details");
+const imageDetailRow         = document.getElementById("local-image-detail");
+const imageDetailSelect      = document.getElementById("cfg-image-detail");
 const ttsVoiceInput      = document.getElementById("cfg-tts-voice");
 const ttsVoiceCombo      = document.getElementById("tts-voice-combo");
 const ttsVoiceDropdown   = document.getElementById("tts-voice-dropdown");
@@ -452,6 +454,12 @@ function handleMessage(data) {
       console.error("[backend]", data.message);
       break;
 
+    case "notice":
+      // Not an error: shown in the status line until the next phase replaces it.
+      setPhase(data.message, "none");
+      console.warn("[backend]", data.message);
+      break;
+
     case "ready_state":
       backendReady = data.ready;
       _modelsReady = (data.vlm ?? true) && (data.tts ?? true);
@@ -574,6 +582,7 @@ function handleMessage(data) {
           currentHidden: currentFrameEl.classList.contains("hidden"),
           diffHtml: diffInfoEl.innerHTML,
           diffHidden: diffInfoEl.classList.contains("hidden"),
+          pushed: !!(data.push && currentFrameUrl),   // the shown frame moves to the previous slot
         };
       }
       showFrame(data.url, data.push);
@@ -596,13 +605,54 @@ function handleMessage(data) {
 
 // Makes `url` the current frame; with `push`, the frame shown so far becomes the previous one.
 function showFrame(url, push) {
-  if (push && currentFrameUrl) {
+  const pushed = push && currentFrameUrl;
+  if (pushed) {
     prevFrameEl.src = currentFrameUrl;
     prevFrameEl.classList.remove("hidden");
   }
   currentFrameUrl = url;
   currentFrameEl.src = url;
   currentFrameEl.classList.remove("hidden");
+  // The old frame slides down into the previous slot, over the new one fading in.
+  if (pushed) slideFrom(prevFrameEl, currentFrameEl.getBoundingClientRect().top);
+  fadeIn(currentFrameEl);
+}
+
+// --- Frame animations. The panels are already in their final state when these start; they
+// only draw the way there (current above previous, so "down" is current -> previous).
+const FRAME_ANIMATION_MS = 350;
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// `el` appears to come from where its top edge was at `fromTop`, above the other images.
+function slideFrom(el, fromTop) {
+  const dy = fromTop - el.getBoundingClientRect().top;
+  if (!dy || reducedMotion()) return;
+  el.style.zIndex = "3";
+  el.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }],
+             { duration: FRAME_ANIMATION_MS, easing: "ease-out" })
+    .finished.catch(() => {}).then(() => { el.style.zIndex = ""; });
+}
+
+function fadeIn(el) {
+  if (!reducedMotion()) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FRAME_ANIMATION_MS });
+}
+
+// Fades out a copy of what `el` shows now, left behind when `el` is about to change.
+function fadeOutCopy(el) {
+  if (reducedMotion() || el.classList.contains("hidden") || !el.getAttribute("src")) return;
+  const panel = el.parentElement;
+  const p = panel.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  const ghost = el.cloneNode();
+  ghost.removeAttribute("id");
+  Object.assign(ghost.style, {
+    position: "absolute", margin: "0", zIndex: "1", pointerEvents: "none",
+    left: `${r.left - p.left - panel.clientLeft}px`, top: `${r.top - p.top - panel.clientTop}px`,
+    width: `${r.width}px`, height: `${r.height}px`,
+  });
+  panel.append(ghost);
+  ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: FRAME_ANIMATION_MS })
+    .finished.catch(() => {}).then(() => ghost.remove());
 }
 
 // What the frame panels showed before a voice turn's screenshot was put up early, kept until
@@ -613,6 +663,10 @@ function restorePreview() {
   const b = _previewBackup;
   if (!b) return;
   _previewBackup = null;
+  // The way the screenshot went in, backwards: the frame in the previous slot slides back up,
+  // and the turn's screenshot fades out under it.
+  const previousTop = prevFrameEl.getBoundingClientRect().top;
+  if (b.pushed) fadeOutCopy(currentFrameEl);
   currentFrameUrl = b.current;
   if (b.current) currentFrameEl.src = b.current; else currentFrameEl.removeAttribute("src");
   currentFrameEl.classList.toggle("hidden", b.currentHidden);
@@ -620,6 +674,7 @@ function restorePreview() {
   prevFrameEl.classList.toggle("hidden", b.prevHidden);
   diffInfoEl.innerHTML = b.diffHtml;
   diffInfoEl.classList.toggle("hidden", b.diffHidden);
+  if (b.pushed) slideFrom(currentFrameEl, previousTop);
 }
 
 // --- Voice input state
@@ -910,6 +965,8 @@ function populateModal() {
   vlmModelInput.value = currentConfig.vlm_model || (vlmCatalogue[vlmProviderSelect.value] ?? [])[0]?.name || "";
   vlmModelOverridesInput.value = currentConfig.vlm_model_overrides ?? "";
   vlmOverridesDetails.open = !!currentConfig.vlm_model_overrides;
+  imageDetailSelect.value = currentConfig.image_detail ?? "model_default";
+  updateImageDetailVisibility();
 
   ttsVoiceInput.value = currentConfig.tts_voice ?? "af_heart";
 
@@ -1019,7 +1076,13 @@ cudaBtn.addEventListener("click", () => {
   });
 });
 
+// Image detail only means something to a local model.
+function updateImageDetailVisibility() {
+  imageDetailRow.classList.toggle("hidden", vlmProviderSelect.value !== "local");
+}
+
 vlmProviderSelect.addEventListener("change", () => {
+  updateImageDetailVisibility();
   vlmModelInput.value              = (vlmCatalogue[vlmProviderSelect.value] ?? [])[0]?.name ?? "";
   vlmModelOverridesInput.value     = "";
   vlmOverridesDetails.open         = false;
@@ -1167,6 +1230,7 @@ modalOk.addEventListener("click", () => {
     vlm_provider: vlmProviderSelect.value || "gemini",
     vlm_model: vlmModelInput.value.trim() || null,
     vlm_model_overrides: overridesRaw || null,
+    image_detail: imageDetailSelect.value || "model_default",
     tts_voice: ttsVoiceInput.value.trim() || "af_heart",
     active_model: cfgAvatarModel.value.trim() || "default",
     idle_to_dance_secs: parseInt(cfgIdleToDance.value, 10) || 180,
@@ -1199,6 +1263,7 @@ modalOk.addEventListener("click", () => {
     updates.vlm_provider !== currentConfig.vlm_provider ||
     updates.vlm_model !== currentConfig.vlm_model ||
     updates.vlm_model_overrides !== currentConfig.vlm_model_overrides ||
+    (updates.vlm_provider === "local" && updates.image_detail !== currentConfig.image_detail) ||
     updates.tts_voice !== currentConfig.tts_voice;
   if (modelChanged) stopCycle();
 

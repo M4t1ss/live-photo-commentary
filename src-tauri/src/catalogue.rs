@@ -30,6 +30,11 @@ pub struct CatalogueEntry {
     /// Local models only.
     #[serde(skip)]
     pub gguf: Option<GgufFiles>,
+    /// Local models only: the most tokens an image may take (see
+    /// `vlm_describer::LlamaCpp::with_image_limit`). `None`: the "Image
+    /// detail" setting, or the model's own limit.
+    #[serde(skip)]
+    pub image_max_tokens: Option<u32>,
 }
 
 /// Providers in the YAML file's order, each with its entries in order
@@ -87,7 +92,8 @@ impl Catalogue {
 
 impl CatalogueEntry {
     /// Merges the "Model overrides" setting (a JSON object) over the entry:
-    /// `generation_kwargs` key by key, `response_re` and the three GGUF
+    /// `generation_kwargs` key by key, `response_re`, `image_max_tokens` (a
+    /// positive number, or `null` for no limit) and the three GGUF
     /// fields (`gguf_repo`, `model_file`, `mmproj_file`) as given. The
     /// PyTorch-era `processor_kwargs` and `model_kwargs` are ignored with a
     /// warning, and so is JSON that doesn't parse.
@@ -111,6 +117,14 @@ impl CatalogueEntry {
         }
         if let Some(value) = overrides.get("response_re") {
             self.response_re = value.as_str().map(str::to_string);
+        }
+        match overrides.get("image_max_tokens") {
+            Some(serde_json::Value::Null) => self.image_max_tokens = None,
+            Some(value) => match value.as_u64().filter(|&n| n > 0) {
+                Some(n) => self.image_max_tokens = Some(n.min(u32::MAX as u64) as u32),
+                None => log::warn!("vlm_model_overrides: image_max_tokens must be a positive number, ignored"),
+            },
+            None => {}
         }
         let given = |key: &str| overrides.get(key).and_then(|v| v.as_str()).map(str::to_string);
         let current = self.gguf.take();
@@ -183,6 +197,7 @@ fn parse_entry(raw: &serde_yaml_ng::Value) -> Result<CatalogueEntry, String> {
         response_re: text("response_re"),
         base_url: text("base_url"),
         gguf,
+        image_max_tokens: raw.get("image_max_tokens").and_then(|v| v.as_u64()).filter(|&n| n > 0).map(|n| n.min(u32::MAX as u64) as u32),
     })
 }
 
@@ -284,6 +299,17 @@ mod tests {
         assert_eq!(fallback.name, "unknown/model");
         assert_eq!(fallback.display_name, "unknown/model");
         assert!(fallback.gguf.is_none());
+    }
+
+    #[test]
+    fn the_image_limit_comes_from_the_entry_or_the_overrides() {
+        let entry = Catalogue::parse(&format!("{LOCAL_ENTRY}    image_max_tokens: 280\n")).unwrap().entry_for_model("org/model");
+        assert_eq!(entry.image_max_tokens, Some(280));
+        assert_eq!(entry.clone().with_overrides(r#"{"image_max_tokens": 560}"#).image_max_tokens, Some(560));
+        assert_eq!(entry.clone().with_overrides(r#"{"image_max_tokens": null}"#).image_max_tokens, None, "null removes it");
+        assert_eq!(entry.clone().with_overrides(r#"{"image_max_tokens": 0}"#).image_max_tokens, Some(280), "ignored");
+        assert_eq!(entry.clone().with_overrides(r#"{"image_max_tokens": "big"}"#).image_max_tokens, Some(280), "ignored");
+        assert_eq!(entry.with_overrides("{}").image_max_tokens, Some(280));
     }
 
     #[test]

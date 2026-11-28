@@ -15,6 +15,11 @@ pub struct Config {
     pub vlm_provider: Option<String>,
     pub vlm_model: Option<String>,
     pub vlm_model_overrides: Option<String>,
+    /// How much of a screenshot a local model gets to see: `"fast"`,
+    /// `"balanced"`, `"detailed"` (caps on the tokens an image takes; see
+    /// [`image_token_cap`]) or `"model_default"` (no cap). A model's own
+    /// `image_max_tokens` entry or override wins.
+    pub image_detail: String,
     pub tts_voice: String,
     pub pre_screenshot_delay: f64,
     pub difference_threshold: f64,
@@ -61,6 +66,7 @@ impl Default for Config {
             vlm_provider: None,
             vlm_model: None,
             vlm_model_overrides: None,
+            image_detail: "model_default".to_string(),
             tts_voice: "af_heart".to_string(),
             pre_screenshot_delay: 2.0,
             difference_threshold: 0.0,
@@ -84,6 +90,18 @@ impl Default for Config {
             voice_threshold_db: -45.0,
             voice_barge_in: false,
         }
+    }
+}
+
+/// The most tokens an image may take for an "Image detail" setting (Gemma 4's
+/// budgets are 70, 140, 280, 560 and 1120); `None` for the model's own limit,
+/// and for a value this version doesn't know.
+pub fn image_token_cap(image_detail: &str) -> Option<u32> {
+    match image_detail {
+        "fast" => Some(280),
+        "balanced" => Some(560),
+        "detailed" => Some(1120),
+        _ => None,
     }
 }
 
@@ -162,6 +180,7 @@ impl Config {
             vlm_provider: get("VLM_PROVIDER").map(str::to_string).or(d.vlm_provider),
             vlm_model: get("VLM_MODEL").map(str::to_string).or(d.vlm_model),
             vlm_model_overrides: get("VLM_MODEL_OVERRIDES").map(str::to_string).or(d.vlm_model_overrides),
+            image_detail: d.image_detail,
             tts_voice: get("TTS_VOICE").map(str::to_string).unwrap_or(d.tts_voice),
             pre_screenshot_delay: parse_or("PRE_SCREENSHOT_DELAY", d.pre_screenshot_delay),
             difference_threshold: parse_or("DIFFERENCE_THRESHOLD", d.difference_threshold),
@@ -218,6 +237,16 @@ fn parse_env_file(text: &str) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_detail_maps_to_token_caps() {
+        assert_eq!(Config::default().image_detail, "model_default");
+        assert_eq!(image_token_cap("model_default"), None);
+        assert_eq!(image_token_cap("fast"), Some(280));
+        assert_eq!(image_token_cap("balanced"), Some(560));
+        assert_eq!(image_token_cap("detailed"), Some(1120));
+        assert_eq!(image_token_cap("from-a-newer-version"), None);
+    }
 
     #[test]
     fn defaults_match_python() {

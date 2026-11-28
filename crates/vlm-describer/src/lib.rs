@@ -34,7 +34,7 @@ pub use error::{Error, Result};
 pub use gemini::Gemini;
 #[cfg(feature = "llama-cpp")]
 pub use llama_cpp::{
-    BackendDevice, DownloadProgress, LlamaCpp, Sampling, backend_devices, download_model, download_repo_file,
+    BackendDevice, DownloadProgress, LlamaCpp, Notice, Sampling, backend_devices, download_model, download_repo_file,
     load_backends, preferred_gpu,
 };
 pub use openai::OpenAi;

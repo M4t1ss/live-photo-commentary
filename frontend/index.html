@@ -87,6 +87,17 @@
           <summary>Model overrides (JSON)</summary>
           <textarea id="cfg-vlm-model-overrides" spellcheck="false" placeholder='{"generation_kwargs": {"max_new_tokens": 200}}'></textarea>
         </details>
+        <div id="local-image-detail" class="hidden">
+          <label>Image detail
+            <select id="cfg-image-detail">
+              <option value="fast">Fast (small image, about 280 tokens)</option>
+              <option value="balanced">Balanced (about 560 tokens)</option>
+              <option value="detailed">Detailed (about 1120 tokens)</option>
+              <option value="model_default">Model default (the most detail)</option>
+            </select>
+          </label>
+          <p class="hint">How much of the screenshot a local model sees. Smaller is faster and uses less video memory; larger reads small text better. A model's own <code>image_max_tokens</code> in the model overrides wins.</p>
+        </div>
         <label>Endpoint URL
           <input type="text" id="cfg-openai-base-url" placeholder="https://…/v1" autocomplete="off" spellcheck="false" />
         </label>

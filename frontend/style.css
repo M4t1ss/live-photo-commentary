@@ -186,6 +186,7 @@ body {
   gap: 4px;
   padding: 4px;
   min-height: 0;
+  position: relative;   /* for the fading copy of a screenshot (fadeOutCopy in app.js) */
 }
 
 #status-bar {
@@ -220,6 +221,7 @@ body {
   object-fit: contain;
   background: #000;
   border-radius: 3px;
+  position: relative;   /* so that a sliding image can be put above the others (z-index) */
 }
 
 #diff-info {

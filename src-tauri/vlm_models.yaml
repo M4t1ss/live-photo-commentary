@@ -14,15 +14,19 @@
 #     gguf_repo: owner/repo               # the repository with the files below
 #     model_file: model-Q4_K_M.gguf
 #     mmproj_file: mmproj-model.gguf      # the vision projector
+#     image_max_tokens: 560               # optional: the most tokens an image may take
+#                                         # (fewer = faster, less detail); overrides the
+#                                         # "Image detail" setting
 #
 # `name` stays the original model's Hugging Face ID, so settings saved by the
 # Python version keep working. Quantisation: Q8_0 for models whose file stays
 # under about 4.5 GB, a 4-bit one (Q4_K_M, or Q4_0 where that is all there is)
 # above that.
 #
-# The "Model overrides (JSON)" setting can change generation_kwargs and
-# response_re, and gguf_repo, model_file and mmproj_file (which is how to use a
-# model that is not listed here).
+# The "Model overrides (JSON)" setting can change generation_kwargs,
+# response_re and image_max_tokens (null for no limit), and gguf_repo,
+# model_file and mmproj_file (which is how to use a model that is not listed
+# here).
 #
 # Cloud
 gemini:

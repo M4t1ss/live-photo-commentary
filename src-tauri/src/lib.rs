@@ -149,5 +149,13 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_, _| {});
+        .run(|app, event| {
+            // `Exit` also arrives when the user quits with Cmd+Q on macOS,
+            // before the process's `exit()` runs its cleanup.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Arc<state::AppState>>() {
+                    state.shutdown();
+                }
+            }
+        });
 }
