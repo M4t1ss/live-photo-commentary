@@ -395,7 +395,10 @@ function handleMessage(data) {
       }
       firstChunkReceived = false;
       if (data.gen !== undefined) _currentAudioGen = data.gen;
-      resetAudio();
+      // Every screenshot sends a frame, also one that is then skipped, so this comes
+      // every few seconds while the screen is idle: only stop what is playing. A
+      // system message that is speaking keeps its subtitle, lip-sync and emotion.
+      if (isPlaying || audioQueue.length > 0) resetAudio();
       _voiceTurnActive = false;
       setPhase(_heardText ? `Answering “${_heardText}”` : "Describing…", "up");
       _heardText = null;
@@ -838,6 +841,9 @@ window.cancelSystemTts = function() {
     currentSystemAudio.pause();
     currentSystemAudio.src = '';
     currentSystemAudio = null;
+    // What the voice drove stops with it.
+    window.setSystemLipSyncData?.([], null);
+    window.setEmotion?.(null);
   }
   systemPlaying = false;
   window.clearSubtitle?.();
