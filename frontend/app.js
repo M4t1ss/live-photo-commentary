@@ -2102,24 +2102,27 @@ document.addEventListener("drop", async (e) => {
   // Models go first, so one dropped together with its configuration is there to receive it.
   const isConfig = (f) => /\.ya?ml$/i.test(f.name);
   const files = [...(e.dataTransfer.files ?? [])]
-    .filter(f => /\.(glb|vrm|ya?ml)$/i.test(f.name))
+    .filter(f => /\.(glb|vrm|vrma|ya?ml)$/i.test(f.name))
     .sort((a, b) => isConfig(a) - isConfig(b));
   if (!files.length) return;
   await _uploadModelFiles(files);
 });
 
-// Uploads the files in order, makes the last one's model the active one and reloads once.
+// Uploads the files in order, makes the last model among them (a .vrma is not one) the
+// active one and reloads once, so that new animations are found too.
 async function _uploadModelFiles(files) {
   try {
     let data = null;
+    let model = null;
     for (const file of files) {
       setPhase(`Uploading ${file.name}…`, "up");
       data = await invoke("upload_model", await file.arrayBuffer(), {
         headers: { "X-Filename": file.name },
       });
+      model = data.name ?? model;
     }
     avatarModelNames = _toModelCandidates(data.names ?? []);
-    await invoke("set_config", { data: { active_model: data.name }, persist: true });
+    if (model) await invoke("set_config", { data: { active_model: model }, persist: true });
     setPhase("Reloading for new model…", "up");
     setTimeout(() => location.reload(), 500);
   } catch (err) {

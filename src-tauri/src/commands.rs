@@ -23,10 +23,11 @@ pub struct PromptsetPayload {
     pub names: Vec<String>,
 }
 
-/// `{name, names}`, what `upload_model` returns.
+/// `{name, names}`, what `upload_model` returns. `name` is the model that was
+/// stored or configured, `null` for an uploaded animation.
 #[derive(Serialize)]
 pub struct UploadPayload {
-    pub name: String,
+    pub name: Option<String>,
     pub names: Vec<String>,
 }
 
@@ -203,6 +204,10 @@ pub fn model_config(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value
     if let serde_json::Value::Object(map) = &mut config {
         map.insert("modelPath".to_string(), serde_json::json!(model_path));
         map.insert("animationsDir".to_string(), serde_json::json!(state.animations_dir()));
+        // Uploaded animations: the folder, and the file names that are in it (they win over
+        // a bundled file of the same name).
+        map.insert("userAnimationsDir".to_string(), serde_json::json!(state.avatar_models().user_animations_dir()));
+        map.insert("userAnimations".to_string(), serde_json::json!(state.avatar_models().user_animation_names()));
     }
     Ok(config)
 }

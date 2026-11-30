@@ -79,14 +79,58 @@ impl AvatarModels {
         Ok(format!("user/{stem}"))
     }
 
-    /// What `upload_model` stores: a `.yaml`/`.yml` file is a model's
-    /// configuration, anything else is a model.
-    pub fn save_upload(&self, filename: &str, data: &[u8]) -> Result<String, String> {
-        let is_yaml = Path::new(filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
-        if is_yaml { self.save_user_yaml(filename, data) } else { self.save_user_model(filename, data) }
+    /// Where uploaded `.vrma` animations go: inside the user models folder,
+    /// which the asset scope already covers, and which no model listing reads.
+    pub fn user_animations_dir(&self) -> PathBuf {
+        self.user_dir.join("animations")
+    }
+
+    /// The file names of the uploaded animations, sorted. A model's YAML names an
+    /// animation by file name, and an uploaded file wins over a bundled one with
+    /// the same name.
+    pub fn user_animation_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.user_animations_dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|name| has_extension(name, &["vrma"]))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Stores a VRM animation under its own file name (the YAML refers to it by that
+    /// name, so it is kept as it is, with the extension in lower case). Refuses a file
+    /// that is not a `.vrma`, and a name that is not a plain file name.
+    pub fn save_user_animation(&self, filename: &str, data: &[u8]) -> Result<(), String> {
+        // The raw string, not `Path`: what counts as a directory part depends on the platform.
+        let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+        let plain = !stem.is_empty()
+            && !stem.starts_with('.')
+            && !stem.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c));
+        if !plain {
+            return Err(format!("\"{filename}\" is not a usable file name for an animation"));
+        }
+        if !is_vrma(data) {
+            return Err(format!("\"{filename}\" is not a VRM animation (.vrma) file"));
+        }
+        let dir = self.user_animations_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(format!("{stem}.vrma")), data).map_err(|e| e.to_string())
+    }
+
+    /// What `upload_model` stores, by extension: `.yaml`/`.yml` is a model's
+    /// configuration, `.vrma` an animation, anything else a model. Returns the
+    /// name of the model that was stored or configured (`None` for an animation).
+    pub fn save_upload(&self, filename: &str, data: &[u8]) -> Result<Option<String>, String> {
+        if has_extension(filename, &["yaml", "yml"]) {
+            self.save_user_yaml(filename, data).map(Some)
+        } else if has_extension(filename, &["vrma"]) {
+            self.save_user_animation(filename, data).map(|()| None)
+        } else {
+            self.save_user_model(filename, data).map(Some)
+        }
     }
 
     /// The keys of the resolved YAML's `tags` mapping; `[]` if there is none.
@@ -150,6 +194,23 @@ fn glb_stems(dir: &Path) -> Vec<String> {
         .collect();
     stems.sort();
     stems
+}
+
+/// Whether `filename` ends in one of `extensions`, ignoring case.
+fn has_extension(filename: &str, extensions: &[&str]) -> bool {
+    // Not `Path::extension`: for ".vrma" that is nothing, and the file would be taken for a model.
+    filename.rsplit_once('.').is_some_and(|(_, e)| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Whether `data` is a VRM animation: a glTF binary whose JSON chunk names the
+/// `VRMC_vrm_animation` extension.
+fn is_vrma(data: &[u8]) -> bool {
+    const EXTENSION: &[u8] = b"VRMC_vrm_animation";
+    if data.len() < 20 || &data[0..4] != b"glTF" || &data[16..20] != b"JSON" {
+        return false;
+    }
+    let length = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+    data.get(20..20usize.saturating_add(length)).is_some_and(|json| json.windows(EXTENSION.len()).any(|w| w == EXTENSION))
 }
 
 /// The name a user file is stored under: its stem, sanitized.
@@ -346,9 +407,10 @@ mod tests {
 
         // The model first, as the page sends them, then its configuration; `.yml` and a
         // name with characters that get sanitized pair up like the model's own.
-        assert_eq!(models.save_upload("My Model! (v2).vrm", b"glb-bytes").unwrap(), "user/My_Model___v2_");
+        let mine = Some("user/My_Model___v2_".to_string());
+        assert_eq!(models.save_upload("My Model! (v2).vrm", b"glb-bytes").unwrap(), mine);
         let yaml = "neck_bone: my_neck\nanimations:\n  idle: Idle\n";
-        assert_eq!(models.save_upload("My Model! (v2).YML", yaml.as_bytes()).unwrap(), "user/My_Model___v2_");
+        assert_eq!(models.save_upload("My Model! (v2).YML", yaml.as_bytes()).unwrap(), mine);
 
         let config = models.model_config("user/My_Model___v2_").unwrap();
         assert_eq!(config["neckBone"], serde_json::json!("my_neck"));
@@ -372,6 +434,61 @@ mod tests {
         assert!(models.save_upload("real.yaml", b"- just\n- a list\n").unwrap_err().contains("mapping"));
         assert!(models.save_upload("real.yaml", &[0xff, 0xfe, 0x00]).unwrap_err().contains("UTF-8"));
         assert_eq!(std::fs::read_to_string(user_dir.join("real.yaml")).unwrap(), "neck_bone: kept\n", "a refused file changes nothing");
+        std::fs::remove_dir_all(model_dir.parent().unwrap()).ok();
+    }
+
+    /// The start of a `.vrma`: a glTF binary whose JSON names the VRM animation extension.
+    fn fake_vrma() -> Vec<u8> {
+        let json = br#"{"extensions":{"VRMC_vrm_animation":{}}}  "#;
+        let mut data = b"glTF".to_vec();
+        data.extend(2u32.to_le_bytes());
+        data.extend((20 + json.len() as u32).to_le_bytes());
+        data.extend((json.len() as u32).to_le_bytes());
+        data.extend(b"JSON");
+        data.extend(json);
+        data
+    }
+
+    #[test]
+    fn an_uploaded_vrma_keeps_its_name_and_is_listed_apart_from_the_models() {
+        let (model_dir, user_dir) = temp_dirs("upload-vrma");
+        let models = AvatarModels::new(model_dir.clone(), user_dir.clone()).unwrap();
+        assert_eq!(models.user_animation_names(), Vec::<String>::new(), "no folder yet is no animations");
+
+        // Spaces and brackets stay, as the YAML will name the file exactly so; the extension is
+        // lower-cased. It is not a model, so there is nothing to make active.
+        assert_eq!(models.save_upload("Dancing Running Man (1).VRMA", &fake_vrma()).unwrap(), None);
+        assert_eq!(models.save_upload("Idle.vrma", &fake_vrma()).unwrap(), None);
+        assert_eq!(models.user_animation_names(), vec!["Dancing Running Man (1).vrma", "Idle.vrma"]);
+        assert!(models.user_animations_dir().join("Idle.vrma").exists());
+
+        models.save_upload("hero.glb", b"glb-bytes").unwrap();
+        assert_eq!(models.list_names(), vec!["default", "user/hero"], "the animations folder is not a model");
+        std::fs::remove_dir_all(model_dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_vrma_upload_is_refused_when_it_is_not_one_or_has_no_plain_name() {
+        let (model_dir, user_dir) = temp_dirs("upload-vrma-refused");
+        let models = AvatarModels::new(model_dir.clone(), user_dir.clone()).unwrap();
+
+        assert!(models.save_upload("text.vrma", b"hello").unwrap_err().contains("not a VRM animation"));
+        // A model is a glTF binary too, but without the animation extension.
+        let mut model = fake_vrma();
+        let at = model.windows(18).position(|w| w == b"VRMC_vrm_animation").unwrap();
+        model[at..at + 18].copy_from_slice(b"VRMC_vrm_somethin_");
+        assert!(models.save_upload("model.vrma", &model).unwrap_err().contains("not a VRM animation"));
+        // A JSON chunk that claims to be longer than the file.
+        let mut cut = fake_vrma();
+        cut.truncate(40);
+        assert!(models.save_upload("cut.vrma", &cut).is_err());
+
+        // Not a plain file name: nothing, and nothing outside the animations folder, is written.
+        for bad in [".vrma", "a:b.vrma", "what?.vrma", "../evil.vrma", "..\\evil.vrma", "dir/evil.vrma"] {
+            assert!(models.save_upload(bad, &fake_vrma()).unwrap_err().contains("usable file name"), "{bad}");
+        }
+        assert_eq!(models.user_animation_names(), Vec::<String>::new(), "nothing refused was stored");
+        assert!(!user_dir.join("evil.vrma").exists() && !user_dir.parent().unwrap().join("evil.vrma").exists());
         std::fs::remove_dir_all(model_dir.parent().unwrap()).ok();
     }
 

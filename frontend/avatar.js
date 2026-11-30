@@ -833,6 +833,11 @@ function _trimClip(clip, start, end) {
 // Resolves an animation clip from an entry (string filename, or object with
 // {filename, eyeContact, start, end}). eyeContact (true/false/null) and any
 // trim bounds are stored/applied so callers don't need to know the difference.
+// The .vrma files the user uploaded, and the folder they are in; one of them is
+// loaded from there instead of from the bundled folder. Set by initAvatar.
+let _userAnimations = new Set();
+let _userAnimationsDir = null;
+
 // Loads .vrma files from the backend; looks up other names in gltf.animations.
 function _resolveAnimClip(entry, animationsDir, gltf, vrm) {
   const nameOrPath = typeof entry === 'string' ? entry : entry?.filename;
@@ -849,7 +854,7 @@ function _resolveAnimClip(entry, animationsDir, gltf, vrm) {
       const vrmaLoader = new GLTFLoader();
       vrmaLoader.register((parser) => new VRMAnimationLoaderPlugin(parser));
       vrmaLoader.load(
-        convertFileSrc(`${animationsDir}/${nameOrPath}`),
+        convertFileSrc(`${_userAnimations.has(nameOrPath) ? _userAnimationsDir : animationsDir}/${nameOrPath}`),
         (vrmaGltf) => {
           try {
             const vrmAnimation = vrmaGltf.userData.vrmAnimations?.[0];
@@ -918,6 +923,8 @@ async function _loadTagAnimClips(rawTags, animationsDir, gltf, vrm) {
 // and animation paths).
 window.initAvatar = function (config) {
   const { modelPath, animationsDir } = config;
+  _userAnimations = new Set(config.userAnimations ?? []);
+  _userAnimationsDir = config.userAnimationsDir ?? null;
   _visemeMap  = config.visemeMap   ?? {};
   const rawTags = config.tags ?? {};
   _tagMorphs  = _parseTagMorphs(rawTags);
