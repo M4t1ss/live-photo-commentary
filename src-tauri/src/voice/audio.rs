@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn a_recording_starts_with_the_pre_roll_and_keeps_everything_after() {
         let mut recorder = Recorder::new(16_000);
-        recorder.push(&vec![0.1; 16_000]); // before the speech
+        recorder.push(&vec![0.1; 16_000 / 1000 * PRE_ROLL_MS * 2]); // before the speech: more than the pre-roll
         recorder.start();
         assert!(recorder.is_recording());
         recorder.push(&vec![0.2; 16_000]); // the speech
