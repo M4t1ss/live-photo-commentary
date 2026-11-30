@@ -1,0 +1,304 @@
+# Avatar model configuration.
+# Pair this file with a .glb file in the same directory.
+# Reload the app after editing.
+
+max_envelope_duration: 0.3 # seconds — maximum duration of coarticulation before/after each phoneme
+
+# ── Lighting ──────────────────────────────────────────────────────────────────
+lighting:
+  - type: ambient
+    color: "#ffffff"
+    intensity: 1.0
+  - type: directional
+    color: "#fff4e0"
+    intensity: 2.5
+    position: [1, 2, 3]
+  - type: directional
+    color: "#d0e8ff"
+    intensity: 0.8
+    position: [-2, 0.5, -1]
+
+# ── Idle / talking body animations (.vrma file names or glb clip names) ─────
+# Each entry can be a plain filename string or an object:
+#   filename: Clip.vrma
+#   eyeContact: true   # true = force tracking, false = force suspended, null = default switching
+#   start: 1.5         # trim clip to [start, end] (both optional). A number is
+#   end: 4.0           # seconds; a string ending in "%" is a fraction of the
+#                      # clip's duration, e.g. start: "50%", end: "100%".
+animations:
+  walk_in:
+    filename: Walk In Circle.vrma
+    start: "50%"
+    end: "100%"
+  walk_out:
+    filename: Walk In Circle.vrma
+    start: "0%"
+    end: "50%"
+  idle:
+    - Happy.vrma
+    - Happy Idle.vrma
+    - Bashful.vrma
+    - filename: Look Around.vrma
+      eyeContact: false
+    - filename: Blow A Kiss.vrma
+      eyeContact: true
+  hello:
+    - filename: Waving Hello.vrma
+      eyeContact: true
+  goodbye:
+    - filename: Waving Goodbye.vrma
+      eyeContact: true
+  lonely:
+    - Rejected.vrma
+  dancing:
+    - Dancing.vrma
+    - Arms Hip Hop Dance.vrma
+    - Dancing Maraschino Step.vrma
+    - Dancing Running Man.vrma
+    - Samba Dancing.vrma
+    - Silly Dancing.vrma
+    - Snake Hip Hop Dance.vrma
+    - Twist Dance.vrma
+  talking:
+    - Talking.vrma
+    - Talking (1).vrma
+    - Talking (2).vrma
+    - Talking (3).vrma
+    - Thankful.vrma
+    - Angry.vrma
+    - Standing Arguing.vrma
+    - Standing Arguing (1).vrma
+    - Yelling.vrma
+    - Acknowledging.vrma
+    - Pointing.vrma
+
+# ── Gaze tracking ─────────────────────────────────────────────────────────────
+# Each bone re-aims at the camera every frame, clamped to its own anatomical
+# swing limit relative to its parent. Applied neck → head → eyes, so the eyes
+# only pick up whatever angle neck+head couldn't reach on their own — omit any
+# bone name to disable tracking for that bone.
+neck_bone: J_Bip_C_Neck
+max_neck_angle: 0.3          # radians
+
+head_bone: J_Bip_C_Head
+max_head_angle: 0.6          # radians
+
+left_eye_bone: J_Adj_L_FaceEye
+right_eye_bone: J_Adj_R_FaceEye
+max_eye_angle: 0.15          # radians — shared by both eyes; keep small, eyeball rotation reads as "looking away" fast
+
+# ── Gaze suspension (natural eye-contact rhythm) ─────────────────────────────
+# Alternates between tracking the camera and letting animations drive the bones.
+# Durations use the same OU process as blink — see BlinkDriver for parameter docs.
+gaze_suspension:
+  idle:
+    contact_mean: 3.0   # mean eye-contact duration (s) when not talking
+    contact_min:  1.0
+    contact_max:  8.0
+    away_mean:    5.0   # mean look-away duration (s) when not talking
+    away_min:     1.5
+    away_max:    12.0
+    ou_theta:    0.5
+    ou_sigma:    1.0
+  talking:
+    contact_mean: 5.0   # more eye contact during speech
+    contact_min:  2.0
+    contact_max: 10.0
+    away_mean:    2.5
+    away_min:     0.8
+    away_max:     6.0
+    ou_theta:    0.5
+    ou_sigma:    0.8
+
+# ── Blink animation ───────────────────────────────────────────────────────────
+# Inter-blink intervals are drawn from an OU process (AR(1) discrete form):
+#   IBI_{n+1} = mu + rho*(IBI_n - mu) + sigma_eff*N(0,1),  rho = exp(-ou_theta)
+blink:
+  morphs: [Fcl_EYE_Close]  # morph target(s) to drive; 0 = open, 1 = closed
+  close_duration: 0.12   # seconds — eyelid snap-shut
+  open_duration:  0.20   # seconds — eyelid lift (slower than close)
+  ou_mean:   4.0         # μ — mean inter-blink interval (s); ~15 blinks/min
+  ou_theta:  0.7         # OU θ; autocorrelation ρ = exp(-θ) ≈ 0.50 per blink
+  ou_sigma:  1.5         # steady-state IBI standard deviation (s)
+  ou_min:    0.4         # clamp — shortest allowed interval (s)
+  ou_max:   12.0         # clamp — longest allowed interval (s)
+
+# ── Shared base shapes (YAML anchors) ───────────────────────────────────────
+# Not sent to the frontend — exist only for reuse below.
+bases:
+  bilabial_plosive: &bilabial_plosive   # /p/ /b/ — snap lips shut
+    Fcl_MTH_Close: 0.90
+
+  alveolar_plosive: &alveolar_plosive   # /t/ /d/ — teeth visible
+    Fcl_MTH_I: 0.40
+    Fcl_MTH_Close: 0.20
+
+  velar_plosive: &velar_plosive         # /k/ /ɡ/
+    Fcl_MTH_Close: 0.15
+
+  labiodental: &labiodental             # /f/ /v/ — draw lower lip behind teeth
+    Fcl_MTH_Close: 0.70
+    Fcl_MTH_I: 0.35
+
+  alveolar_sibilant: &alveolar_sibilant # /s/ /z/ — tight wide horizontal teeth
+    Fcl_MTH_I: 0.80
+
+  postalveolar: &postalveolar           # /ʃ/ /ʒ/ — narrow rounded tube mouth
+    Fcl_MTH_U: 0.65
+    Fcl_MTH_I: 0.20
+
+  close_rounded: &close_rounded         # /u/ /ʊ/ base — classic small pursed circle
+    Fcl_MTH_U: 0.85
+
+viseme_map:
+
+  # Vowels ──────────────────────────────────────────────────────────────────
+  ɑ:  { Fcl_MTH_A: 0.95 }                               # "father" — full open back
+  æ:  { Fcl_MTH_A: 0.60, Fcl_MTH_I: 0.50 }               # "cat" — wide open front
+  ə:  { Fcl_MTH_A: 0.30, Fcl_MTH_O: 0.20 }               # schwa — neutral dark vowel
+  ɚ:  { Fcl_MTH_A: 0.25, Fcl_MTH_U: 0.25 }               # r-coloured schwa
+  ɛ:  { Fcl_MTH_E: 0.80, Fcl_MTH_A: 0.20 }               # "bed" — open-mid front
+  ɜ:  { Fcl_MTH_E: 0.50, Fcl_MTH_O: 0.20 }               # "bird" — mid central
+  ɪ:  { Fcl_MTH_I: 0.75, Fcl_MTH_E: 0.20 }               # "bit" — tight near-close
+  ɐ:  { Fcl_MTH_A: 0.70 }                               # near-open central
+  i:  { Fcl_MTH_I: 0.95 }                               # "beat" — complete smile width
+  u:                                                                # "boot" — deep narrow circle
+    <<: *close_rounded
+    Fcl_MTH_U: 0.90
+  ʊ:                                                                # "book" — slightly wider pucker
+    <<: *close_rounded
+    Fcl_MTH_U: 0.70
+    Fcl_MTH_O: 0.25
+  ɔ:  { Fcl_MTH_O: 0.85, Fcl_MTH_U: 0.20 }               # "thought" — heavy rounded back
+  ʌ:  { Fcl_MTH_A: 0.45, Fcl_MTH_O: 0.30 }               # "but" — unrounded open back
+  ɒ:  { Fcl_MTH_O: 0.95 }                               # British "lot" — low dropped O
+  ɨ:  { Fcl_MTH_I: 0.50, Fcl_MTH_U: 0.35 }               # close central unrounded
+  ɤ:  { Fcl_MTH_O: 0.35, Fcl_MTH_E: 0.35 }               # close-mid back unrounded
+  ø:  { Fcl_MTH_O: 0.45, Fcl_MTH_I: 0.30 }               # "peu" — mixed rounded front
+  œ:  { Fcl_MTH_O: 0.40, Fcl_MTH_E: 0.40 }               # "peur" — loose open rounded
+  ɯ:  { Fcl_MTH_U: 0.40, Fcl_MTH_I: 0.50 }               # close back unrounded
+  ᵻ:  { Fcl_MTH_I: 0.45, Fcl_MTH_E: 0.15 }               # near-close central
+  ᵊ:  { Fcl_MTH_A: 0.15, Fcl_MTH_O: 0.10 }               # superscript schwa
+
+  # Plosives ────────────────────────────────────────────────────────────────
+  p: *bilabial_plosive
+  b: *bilabial_plosive
+  t: *alveolar_plosive
+  d: *alveolar_plosive
+  k: *velar_plosive
+  ɡ: *velar_plosive
+  ʈ: *alveolar_plosive                                             # voiceless retroflex plosive
+  ɖ: *alveolar_plosive                                             # voiced retroflex plosive
+  ɟ: { Fcl_MTH_I: 0.40 }                                 # voiced palatal plosive
+  ʔ: {}                                                # glottal stop
+
+  # Fricatives ──────────────────────────────────────────────────────────────
+  f: *labiodental
+  v:                                                               # /v/ — minor drop in pressure
+    <<: *labiodental
+    Fcl_MTH_Close: 0.60
+  θ:  { Fcl_MTH_I: 0.35, Fcl_MTH_A: 0.10 }               # "think" — front flat opening
+  ð:  { Fcl_MTH_I: 0.35, Fcl_MTH_A: 0.10 }               # "this"
+  s: *alveolar_sibilant
+  z:                                                               # /z/ — step down tension
+    <<: *alveolar_sibilant
+    Fcl_MTH_I: 0.70
+  ʃ: *postalveolar                                                 # "ship"
+  ʒ:                                                               # "measure"
+    <<: *postalveolar
+    Fcl_MTH_U: 0.55
+  h:  { Fcl_MTH_A: 0.20 }                               # glottal — slight vertical relax
+  ɸ:  { Fcl_MTH_Close: 0.35, Fcl_MTH_U: 0.35 }                      # voiceless bilabial fricative
+  β:  { Fcl_MTH_Close: 0.30, Fcl_MTH_U: 0.30 }                      # voiced bilabial fricative
+  ɣ:  { Fcl_MTH_E: 0.15 }                               # voiced velar fricative
+  χ:  { Fcl_MTH_A: 0.15 }                               # voiceless uvular fricative
+  ʁ:  { Fcl_MTH_A: 0.15 }                               # voiced uvular fricative
+  ɕ:  { Fcl_MTH_I: 0.60, Fcl_MTH_U: 0.20 }               # voiceless alveolo-palatal fricative
+  ʂ:  { Fcl_MTH_I: 0.50 }                                # voiceless retroflex fricative
+  ç:  { Fcl_MTH_I: 0.30 }                                # voiceless palatal fricative
+  ʝ:  { Fcl_MTH_I: 0.40 }                                # voiced palatal fricative
+
+  # Affricates ──────────────────────────────────────────────────────────────
+  ʧ:  { Fcl_MTH_I: 0.50, Fcl_MTH_U: 0.35 }               # "chip"
+  ʤ:  { Fcl_MTH_I: 0.45, Fcl_MTH_U: 0.35 }               # "jump"
+  ʦ:  { Fcl_MTH_I: 0.65 }                                # voiceless alveolar "ts"
+  ʨ:  { Fcl_MTH_I: 0.60, Fcl_MTH_U: 0.20 }               # voiceless alveolo-palatal
+  ʣ:  { Fcl_MTH_I: 0.55 }                                # voiced alveolar "dz"
+  ʥ:  { Fcl_MTH_I: 0.50, Fcl_MTH_U: 0.20 }               # voiced alveolo-palatal
+
+  # Nasals ──────────────────────────────────────────────────────────────────
+  m:  { Fcl_MTH_Close: 0.85 }                                      # lips clamped
+  n:  { Fcl_MTH_I: 0.25 }
+  ŋ:  { Fcl_MTH_I: 0.20 }                               # "sing"
+  ɲ:  { Fcl_MTH_I: 0.30 }                               # palatal nasal
+  ɳ:  { Fcl_MTH_I: 0.20 }                               # retroflex nasal
+  ɴ:  { Fcl_MTH_I: 0.15 }                               # uvular nasal
+
+  # Approximants ────────────────────────────────────────────────────────────
+  l:  { Fcl_MTH_I: 0.30 }
+  ɹ:  { Fcl_MTH_U: 0.30, Fcl_MTH_O: 0.10 }
+  w:  { Fcl_MTH_U: 0.90 }                               # strong tight circle
+  j:  { Fcl_MTH_I: 0.80 }                               # "yet" — flat stretch front
+  ɾ:  { Fcl_MTH_I: 0.20 }                               # alveolar tap
+  ɽ:  { Fcl_MTH_I: 0.18 }                               # retroflex flap
+  ɻ:  { Fcl_MTH_U: 0.25 }                               # retroflex approximant
+  ʋ:  { Fcl_MTH_Close: 0.30, Fcl_MTH_I: 0.20 }                     # labiodental approximant
+  ʎ:  { Fcl_MTH_I: 0.40 }                               # palatal lateral approximant
+  ɰ:  { Fcl_MTH_I: 0.20 }                               # velar approximant
+  ɥ:  { Fcl_MTH_U: 0.50, Fcl_MTH_I: 0.40 }               # labialized palatal approximant
+
+  # Prosodic / non-visual ───────────────────────────────────────────────────
+  ˈ:  {}   # primary stress
+  ˌ:  {}   # secondary stress
+  ː:  {}   # length mark
+  ↓:  {}   # falling tone
+  →:  {}   # level tone
+  ↗:  {}   # rising tone
+  ↘:  {}   # falling tone (variant)
+  ʰ:  {}   # aspiration diacritic
+  ʲ:  {}   # palatalization diacritic
+  ᵝ:  {}   # labialization diacritic
+  ꭨ:  {}   # phonetic notation mark (U+AB68)
+  "̃":  {}  # nasalization (combining tilde)
+
+  # ── Other-language ASCII phonemes ────────────────────────────────────────
+  a:  { Fcl_MTH_A: 0.90 }                               # open front unrounded
+  e:  { Fcl_MTH_E: 0.85 }                               # mid front unrounded
+  o:  { Fcl_MTH_O: 0.85 }                               # mid back rounded
+  c:  { Fcl_MTH_I: 0.55 }                               # variant affricate
+  q:  { Fcl_MTH_A: 0.30 }                               # uvular plosive
+  r:  { Fcl_MTH_U: 0.30 }                               # generic rhotic
+  x:  { Fcl_MTH_E: 0.15 }                               # voiceless velar fricative
+  y:  { Fcl_MTH_U: 0.60, Fcl_MTH_I: 0.25 }               # close front rounded (German ü)
+  A:  { Fcl_MTH_A: 0.95 }                               # Japanese /a/ — clean, native shape
+  I:  { Fcl_MTH_I: 0.95 }                               # Japanese /i/
+  O:  { Fcl_MTH_O: 0.90 }                               # Japanese /o/
+  Q:  {}                                                           # Japanese sokuon (geminate onset)
+  S:  { Fcl_MTH_I: 0.75 }                               # Japanese /s/ — clean sibilant
+  T:  { Fcl_MTH_I: 0.40, Fcl_MTH_Close: 0.15 }          # Japanese /t/
+  W:  { Fcl_MTH_U: 0.90 }                               # Japanese /w/
+  Y:  { Fcl_MTH_I: 0.75 }                               # Japanese /j/
+
+  # Punctuation and symbols — no mouth movement
+  ";": {}
+  ":": {}
+  ",": {}
+  ".": {}
+  "!": {}
+  "?": {}
+  "—": {}
+  "…": {}
+  '"':  {}
+  "(": {}
+  ")": {}
+  "“": {}   # left double curly quote "
+  "”": {}   # right double curly quote "
+  " ": {}
+
+tags:
+  neutral: {}
+  angry:    { Fcl_BRW_Angry:    1.0, Fcl_EYE_Angry:    1.0 }
+  fun:      { Fcl_BRW_Fun:      1.0, Fcl_EYE_Fun:      1.0 }
+  joy:      { Fcl_BRW_Joy:      1.0, Fcl_EYE_Joy:      1.0 }
+  sorrow:   { Fcl_BRW_Sorrow:   1.0, Fcl_EYE_Sorrow:   1.0 }
+  surprised: { Fcl_BRW_Surprised: 1.0, Fcl_EYE_Surprised: 1.0 }
