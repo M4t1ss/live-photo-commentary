@@ -17,6 +17,24 @@ use crate::prompts::Prompts;
 /// within about 100 ms.
 pub type CancelFn<'a> = &'a (dyn Fn() -> bool + Sync);
 
+/// What a cancelled text generation leaves behind, so that the same call
+/// made again (same prompts, same model) carries on from where it stopped
+/// instead of starting over. Only a local model uses it: it is the tokens
+/// written so far, which the next call feeds back into a fresh context, the
+/// way the prompt is, before writing on. A cloud request leaves nothing and
+/// starts over. See [`Describer::generate_resumable`].
+#[derive(Debug, Default)]
+pub struct Resume {
+    pub(crate) tokens: Vec<i32>,
+}
+
+impl Resume {
+    /// How many tokens have been written so far.
+    pub fn tokens_so_far(&self) -> usize {
+        self.tokens.len()
+    }
+}
+
 /// Per-call settings of [`Describer::describe_with`].
 #[derive(Clone, Copy, Default)]
 pub struct DescribeOptions<'a> {
@@ -121,8 +139,22 @@ impl Describer {
     /// Text-only generation, e.g. for greetings. Uses the describer's system
     /// prompt unless another is given. Doesn't touch the history.
     pub async fn generate(&self, prompt: &str, system_prompt: Option<&str>) -> Result<String> {
+        self.generate_resumable(prompt, system_prompt, &|| false, &mut Resume::default()).await
+    }
+
+    /// Like [`generate`](Self::generate); if the cancel function fires,
+    /// returns [`Error::Cancelled`](crate::Error::Cancelled), with what has
+    /// been written so far in `resume`. Calling it again with the same
+    /// `resume` (and the same prompts and model) carries on from there.
+    pub async fn generate_resumable(
+        &self,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        cancel: CancelFn<'_>,
+        resume: &mut Resume,
+    ) -> Result<String> {
         let system_prompt = system_prompt.unwrap_or(&self.prompts.system_prompt);
-        self.run_prompt(prompt, &[], Some(system_prompt), &|| false).await
+        self.run_prompt_resumable(prompt, &[], Some(system_prompt), cancel, resume).await
     }
 
     /// The comments so far, oldest first.
@@ -157,10 +189,21 @@ impl Describer {
         system_prompt: Option<&str>,
         cancel: CancelFn<'_>,
     ) -> Result<String> {
+        self.run_prompt_resumable(user_prompt, images, system_prompt, cancel, &mut Resume::default()).await
+    }
+
+    async fn run_prompt_resumable(
+        &self,
+        user_prompt: &str,
+        images: &[&DynamicImage],
+        system_prompt: Option<&str>,
+        cancel: CancelFn<'_>,
+        resume: &mut Resume,
+    ) -> Result<String> {
         log::debug!("system_prompt:\n{}", system_prompt.unwrap_or(""));
         log::debug!("user_prompt:\n{user_prompt}");
         let start = Instant::now();
-        let response = self.backend.prompt_model(user_prompt, images, system_prompt, cancel).await?;
+        let response = self.backend.prompt_model(user_prompt, images, system_prompt, cancel, resume).await?;
         log::info!("response ({:.1}s):\n{response}", start.elapsed().as_secs_f64());
         Ok(response)
     }

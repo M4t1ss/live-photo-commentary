@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::Engine;
 use image::DynamicImage;
 
-use crate::describer::CancelFn;
+use crate::describer::{CancelFn, Resume};
 use crate::error::{Error, Result};
 use crate::gemini::Gemini;
 #[cfg(feature = "llama-cpp")]
@@ -26,13 +26,16 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// Returns [`Error::Cancelled`] as soon as `cancel` returns true.
+    /// Returns [`Error::Cancelled`] as soon as `cancel` returns true. A local
+    /// model then leaves what it has written in `resume`, and carries on from
+    /// there if it is given the same one again.
     pub(crate) async fn prompt_model(
         &self,
         user_prompt: &str,
         images: &[&DynamicImage],
         system_prompt: Option<&str>,
         cancel: CancelFn<'_>,
+        #[cfg_attr(not(feature = "llama-cpp"), allow(unused_variables))] resume: &mut Resume,
     ) -> Result<String> {
         match self {
             Self::Gemini(gemini) => {
@@ -43,7 +46,7 @@ impl Backend {
             }
             // Checks `cancel` itself, before every token.
             #[cfg(feature = "llama-cpp")]
-            Self::LlamaCpp(model) => model.prompt_model(user_prompt, images, system_prompt, cancel).await,
+            Self::LlamaCpp(model) => model.prompt_model(user_prompt, images, system_prompt, cancel, resume).await,
         }
     }
 }

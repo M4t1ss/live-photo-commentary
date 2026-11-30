@@ -19,8 +19,9 @@ use llama_cpp_2::mtmd::{
     mtmd_default_marker,
 };
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
 
-use crate::describer::CancelFn;
+use crate::describer::{CancelFn, Resume};
 use crate::error::{Error, Result};
 use crate::prompts::{Segment, segments};
 
@@ -187,12 +188,17 @@ impl LlamaCpp {
     /// `cancel` is checked before every token, so a cancelled reply stops
     /// within one token's time; evaluating the prompt and images (a second or
     /// so) can't be interrupted, so it is checked before and after that.
+    ///
+    /// The tokens written so far are kept in `resume`. Given the same one
+    /// again, for the same prompt and images, the call feeds them back into
+    /// its fresh context, as it does the prompt, and writes on from there.
     pub(crate) async fn prompt_model(
         &self,
         user_prompt: &str,
         images: &[&DynamicImage],
         system_prompt: Option<&str>,
         cancel: CancelFn<'_>,
+        resume: &mut Resume,
     ) -> Result<String> {
         if cancel() {
             return Err(Error::Cancelled);
@@ -247,8 +253,22 @@ impl LlamaCpp {
         let mut sampler = sampler(&self.sampling);
         let vocab = self.model.vocab();
         let mut output = Vec::new();
+        // What an earlier, cancelled call wrote goes in like the prompt did:
+        // one decode, whose last token's logits the next token is sampled from.
+        if !resume.tokens.is_empty() {
+            let last = resume.tokens.len() - 1;
+            let mut written = LlamaBatch::new(resume.tokens.len(), 1);
+            for (i, &id) in resume.tokens.iter().enumerate() {
+                let token = LlamaToken(id);
+                written.add(token, n_past + i as i32, &[0], i == last).map_err(local_error)?;
+                sampler.accept(token);
+                output.extend(vocab.token_to_piece(token, false, None));
+            }
+            context.decode(&mut written).map_err(local_error)?;
+            n_past += resume.tokens.len() as i32;
+        }
         let mut batch = LlamaBatch::new(1, 1);
-        for _ in 0..self.sampling.max_new_tokens {
+        for _ in resume.tokens.len()..self.sampling.max_new_tokens {
             if cancel() {
                 return Err(Error::Cancelled);
             }
@@ -258,11 +278,14 @@ impl LlamaCpp {
                 break;
             }
             output.extend(vocab.token_to_piece(token, false, None));
+            resume.tokens.push(token.0);
             batch.clear();
             batch.add(token, n_past, &[0], true).map_err(local_error)?;
             context.decode(&mut batch).map_err(local_error)?;
             n_past += 1;
         }
+        // Finished: nothing left to carry on from.
+        resume.tokens.clear();
 
         let text = String::from_utf8_lossy(&output).trim().to_string();
         if text.is_empty() {

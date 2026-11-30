@@ -27,6 +27,11 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 tokio = { version = "1.53.2", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6.5"
 
+# Only has an engine to run with this feature; without it, it would build with warnings.
+[[example]]
+name = "local"
+required-features = ["llama-cpp"]
+
 [features]
 # Local models with llama.cpp (GGUF models), and downloading them.
 llama-cpp = ["dep:llama-cpp-2", "dep:minijinja", "dep:minijinja-contrib", "dep:hf-hub"]

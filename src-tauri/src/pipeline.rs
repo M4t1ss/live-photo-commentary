@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use image::DynamicImage;
@@ -42,7 +42,16 @@ pub trait DescriberOps: Send {
         previous: Option<&DynamicImage>,
         options: &vlm_describer::DescribeOptions<'_>,
     ) -> impl Future<Output = Result<String, String>> + Send;
-    fn generate(&mut self, prompt: &str, system_prompt: Option<&str>) -> impl Future<Output = Result<String, String>> + Send;
+    /// Text-only generation. Like `describe`, gives up early (with an error)
+    /// once `cancel` returns true, leaving what it has written in `resume`:
+    /// called again with it, it carries on from there.
+    fn generate(
+        &mut self,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        cancel: vlm_describer::CancelFn<'_>,
+        resume: &mut vlm_describer::Resume,
+    ) -> impl Future<Output = Result<String, String>> + Send;
     fn reset(&mut self);
 }
 
@@ -64,8 +73,16 @@ impl DescriberOps for vlm_describer::Describer {
         vlm_describer::Describer::describe_with(self, current, previous, options).await.map_err(|e| e.to_string())
     }
 
-    async fn generate(&mut self, prompt: &str, system_prompt: Option<&str>) -> Result<String, String> {
-        vlm_describer::Describer::generate(self, prompt, system_prompt).await.map_err(|e| e.to_string())
+    async fn generate(
+        &mut self,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        cancel: vlm_describer::CancelFn<'_>,
+        resume: &mut vlm_describer::Resume,
+    ) -> Result<String, String> {
+        vlm_describer::Describer::generate_resumable(self, prompt, system_prompt, cancel, resume)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn reset(&mut self) {
@@ -107,11 +124,53 @@ enum VlmJob<D> {
     SetDescriber(Option<D>, mpsc::Sender<()>),
     SetPrompts(vlm_describer::Prompts),
     Generate { prompt: String, system_prompt: Option<String>, reply: mpsc::Sender<Result<String, String>> },
+    /// A generation that only runs while nothing else is waiting; see
+    /// [`BackgroundJob`].
+    Background(BackgroundJob),
     Reset,
     /// Replies once dequeued; lets a caller wait for everything sent before
     /// it to have been fully processed (tests only, see `flush_vlm`).
     #[cfg_attr(not(test), allow(dead_code))]
     Sync(mpsc::Sender<()>),
+}
+
+/// A text generation for the gaps between descriptions. The VLM worker keeps
+/// it aside and works on it only while its queue is empty; a job arriving in
+/// the queue stops it (checked before every token), and it carries on from
+/// where it stopped (`resume`) once the queue is empty again.
+struct BackgroundJob {
+    prompt: String,
+    system_prompt: Option<String>,
+    /// What has been written so far, if it was stopped.
+    resume: vlm_describer::Resume,
+    /// True once nobody wants the result any more (the messages were
+    /// discarded or are being made again): the job is then answered with an
+    /// error instead of being finished.
+    stale: Box<dyn Fn() -> bool + Send + Sync>,
+    reply: mpsc::Sender<Result<String, String>>,
+}
+
+/// The jobs of the second describer's worker, which a remote provider has
+/// (see [`Pipeline::set_background_describer`]).
+enum BackgroundWorkerJob<D> {
+    Generate(BackgroundJob),
+    SetDescriber(Option<D>, mpsc::Sender<()>),
+}
+
+/// The sending end of the VLM worker's queue, counting the jobs waiting in
+/// it, so that a [`BackgroundJob`] can tell when it should make way.
+struct VlmQueue<D> {
+    tx: mpsc::Sender<VlmJob<D>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl<D> VlmQueue<D> {
+    fn send(&self, job: VlmJob<D>) -> Result<(), mpsc::SendError<VlmJob<D>>> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.tx.send(job).inspect_err(|_| {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        })
+    }
 }
 
 enum TtsJob<S> {
@@ -168,6 +227,7 @@ fn run_vlm_worker<D, S>(
     generation: Arc<AtomicU64>,
     pending_frame: Arc<AtomicBool>,
     pending_cycle_tts: Arc<AtomicU64>,
+    waiting: Arc<AtomicUsize>,
     tts_tx: mpsc::Sender<TtsJob<S>>,
     sink: EventSink,
 ) where
@@ -179,8 +239,27 @@ fn run_vlm_worker<D, S>(
         .build()
         .expect("current-thread tokio runtime should build");
     let mut describer: Option<D> = None;
+    // The generation kept aside for the gaps between jobs (see `BackgroundJob`).
+    let mut background: Option<BackgroundJob> = None;
 
-    while let Ok(job) = rx.recv() {
+    loop {
+        let job = if background.is_some() {
+            match rx.try_recv() {
+                Ok(job) => job,
+                Err(mpsc::TryRecvError::Empty) => {
+                    let job = background.take().expect("checked above");
+                    background = run_background(&rt, describer.as_mut(), job, &waiting);
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
+        waiting.fetch_sub(1, Ordering::SeqCst);
         match job {
             VlmJob::Frame { gen, current, previous, max_history_size, user_text } => {
                 // Dequeuing frees the "queue of one" slot immediately, even
@@ -231,10 +310,17 @@ fn run_vlm_worker<D, S>(
             }
             VlmJob::Generate { prompt, system_prompt, reply } => {
                 let result = match describer.as_mut() {
-                    Some(d) => rt.block_on(d.generate(&prompt, system_prompt.as_deref())),
+                    Some(d) => {
+                        rt.block_on(d.generate(&prompt, system_prompt.as_deref(), &|| false, &mut vlm_describer::Resume::default()))
+                    }
                     None => Err("No VLM configured".to_string()),
                 };
                 let _ = reply.send(result);
+            }
+            VlmJob::Background(new) => {
+                if let Some(old) = background.replace(new) {
+                    let _ = old.reply.send(Err("superseded".to_string()));
+                }
             }
             VlmJob::Reset => {
                 if let Some(d) = describer.as_mut() {
@@ -242,6 +328,63 @@ fn run_vlm_worker<D, S>(
                 }
             }
             VlmJob::Sync(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// Works on `job` until it is finished or a job arrives in the queue
+/// (`waiting`). In the second case the job is handed back, with what it has
+/// written so far, to be carried on when the queue is empty (a model that
+/// can't carry on, a cloud one, starts over).
+fn run_background<D: DescriberOps>(
+    rt: &tokio::runtime::Runtime,
+    describer: Option<&mut D>,
+    mut job: BackgroundJob,
+    waiting: &AtomicUsize,
+) -> Option<BackgroundJob> {
+    if (job.stale)() {
+        let _ = job.reply.send(Err("superseded".to_string()));
+        return None;
+    }
+    let Some(d) = describer else {
+        let _ = job.reply.send(Err("No VLM configured".to_string()));
+        return None;
+    };
+    let stale = &job.stale;
+    let must_stop = || waiting.load(Ordering::SeqCst) > 0 || stale();
+    let result = rt.block_on(d.generate(&job.prompt, job.system_prompt.as_deref(), &must_stop, &mut job.resume));
+    if (job.stale)() {
+        let _ = job.reply.send(Err("superseded".to_string()));
+        return None;
+    }
+    if result.is_err() && waiting.load(Ordering::SeqCst) > 0 {
+        return Some(job);
+    }
+    let _ = job.reply.send(result);
+    None
+}
+
+/// The worker of a remote provider's second describer: it makes the gap
+/// messages on a thread of its own, so that nothing has to make way for
+/// anything. Only a stale job is stopped.
+fn run_background_worker<D: DescriberOps>(rx: mpsc::Receiver<BackgroundWorkerJob<D>>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread tokio runtime should build");
+    let mut describer: Option<D> = None;
+    let nothing_waiting = AtomicUsize::new(0);
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            BackgroundWorkerJob::Generate(job) => {
+                // With nothing ever waiting, the job is always finished or dropped.
+                let _ = run_background(&rt, describer.as_mut(), job, &nothing_waiting);
+            }
+            BackgroundWorkerJob::SetDescriber(new, ack) => {
+                describer = new;
                 let _ = ack.send(());
             }
         }
@@ -348,6 +491,29 @@ struct PregenMessage {
     chunks: Vec<ChunkEvent>,
 }
 
+/// The system messages that are not made before the cycle starts but in the
+/// gaps between descriptions, and made again after each use, so that a
+/// message that comes up repeatedly (the lonely one) is not always the same.
+/// One that is not ready when its moment comes is replaced by the one played
+/// last, and by nothing if there is none. The greeting is not among them: it
+/// is made up front, and the cycle waits for it.
+const GAP_MESSAGES: [&str; 2] = ["farewell", "lonely"];
+
+fn is_gap_message(name: &str) -> bool {
+    GAP_MESSAGES.contains(&name)
+}
+
+/// What a background generation's error says when it was dropped on purpose.
+const SUPERSEDED: &str = "superseded";
+
+/// The prompts the gap messages are made from, as last given to
+/// [`Pipeline::refill_gap_messages`].
+#[derive(Clone, PartialEq)]
+struct GapSpec {
+    prompts: HashMap<String, String>,
+    system_prompt: String,
+}
+
 /// Frame differencing plus the VLM/TTS worker threads. Generic over the
 /// describer/synthesizer traits so it can be driven by fakes in tests.
 pub struct Pipeline<D, S> {
@@ -363,11 +529,30 @@ pub struct Pipeline<D, S> {
     /// the `tts_busy_error...` test).
     #[cfg_attr(not(test), allow(dead_code))]
     pending_cycle_tts: Arc<AtomicU64>,
+    /// The messages ready to be played, by name.
     pregen_messages: Mutex<HashMap<String, PregenMessage>>,
+    /// The gap message last played, by name, for when the next one is not
+    /// ready.
+    played_messages: Mutex<HashMap<String, PregenMessage>>,
     /// Bumped by every `pregen_system_messages` and `discard_pregen_messages`;
     /// a pre-generation that finds it changed has been superseded.
     pregen_epoch: AtomicU64,
-    vlm_tx: mpsc::Sender<VlmJob<D>>,
+    /// What the gap messages are made from; `None` until
+    /// `refill_gap_messages` is told, and again after a discard.
+    gap_spec: Mutex<Option<GapSpec>>,
+    /// Bumped when the gap messages' prompts change and by every discard; the
+    /// generation of a gap message that finds it changed is dropped.
+    gap_epoch: Arc<AtomicU64>,
+    /// Whether a thread is making gap messages, and how often it has been
+    /// asked to (so that it notices a request that comes in as it finishes).
+    refilling: AtomicBool,
+    refill_requests: AtomicU64,
+    /// The queue of the second describer's worker, and whether it has a
+    /// describer: if so, gap messages are made there instead of in the gaps of
+    /// the VLM worker.
+    background_tx: mpsc::Sender<BackgroundWorkerJob<D>>,
+    background_describer: AtomicBool,
+    vlm_tx: VlmQueue<D>,
     tts_tx: mpsc::Sender<TtsJob<S>>,
     sink: EventSink,
 }
@@ -385,14 +570,20 @@ where
 
         let (vlm_tx, vlm_rx) = mpsc::channel::<VlmJob<D>>();
         let (tts_tx, tts_rx) = mpsc::channel::<TtsJob<S>>();
+        let (background_tx, background_rx) = mpsc::channel::<BackgroundWorkerJob<D>>();
+        let waiting = Arc::new(AtomicUsize::new(0));
 
+        std::thread::spawn(move || run_background_worker(background_rx));
         {
             let generation = Arc::clone(&generation);
             let pending_frame = Arc::clone(&pending_frame);
             let pending_cycle_tts = Arc::clone(&pending_cycle_tts);
+            let waiting = Arc::clone(&waiting);
             let tts_tx = tts_tx.clone();
             let sink = Arc::clone(&sink);
-            std::thread::spawn(move || run_vlm_worker(vlm_rx, generation, pending_frame, pending_cycle_tts, tts_tx, sink));
+            std::thread::spawn(move || {
+                run_vlm_worker(vlm_rx, generation, pending_frame, pending_cycle_tts, waiting, tts_tx, sink)
+            });
         }
         {
             let generation = Arc::clone(&generation);
@@ -409,8 +600,15 @@ where
             pending_frame,
             pending_cycle_tts,
             pregen_messages: Mutex::new(HashMap::new()),
+            played_messages: Mutex::new(HashMap::new()),
             pregen_epoch: AtomicU64::new(0),
-            vlm_tx,
+            gap_spec: Mutex::new(None),
+            gap_epoch: Arc::new(AtomicU64::new(0)),
+            refilling: AtomicBool::new(false),
+            refill_requests: AtomicU64::new(0),
+            background_tx,
+            background_describer: AtomicBool::new(false),
+            vlm_tx: VlmQueue { tx: vlm_tx, waiting },
             tts_tx,
             sink,
         }
@@ -431,6 +629,21 @@ where
         if self.vlm_tx.send(VlmJob::SetDescriber(describer, ack)).is_ok() {
             let _ = rx.recv();
         }
+    }
+
+    /// Sets the second describer, which makes the gap messages on a thread of
+    /// its own, so that they never hold up (or make way for) the VLM. For
+    /// remote providers, which can serve two requests at once; `None` (a local
+    /// model, which can only do one thing at a time) has the VLM make them in
+    /// its gaps instead. Waits like `set_describer`. Call it before the
+    /// messages are made (`refill_gap_messages`) after a describer swap.
+    pub fn set_background_describer(&self, describer: Option<D>) {
+        let present = describer.is_some();
+        let (ack, rx) = mpsc::channel();
+        if self.background_tx.send(BackgroundWorkerJob::SetDescriber(describer, ack)).is_ok() {
+            let _ = rx.recv();
+        }
+        self.background_describer.store(present, Ordering::SeqCst);
     }
 
     /// Replaces the live synthesizer, waiting the same way as `set_describer`.
@@ -648,24 +861,49 @@ where
     }
 
     /// Replays previously pre-generated chunks for `name`, always ending
-    /// with `system_tts_done`.
-    pub fn play_system_message(&self, name: &str) {
-        let chunks = self.pregen_messages.lock().expect("pregen mutex should not be poisoned").get(name).map(|m| m.chunks.clone());
+    /// with `system_tts_done`. Playing a gap message (see [`GAP_MESSAGES`])
+    /// uses it up, starts making the next one, and plays the previous one
+    /// again if the next is not ready yet; nothing is played if there is none.
+    pub fn play_system_message(self: &Arc<Self>, name: &str) {
+        let gap = is_gap_message(name);
+        let chunks = if gap {
+            self.take_gap_message(name)
+        } else {
+            self.pregen_messages.lock().expect("pregen mutex should not be poisoned").get(name).map(|m| m.chunks.clone())
+        };
         for chunk in chunks.into_iter().flatten() {
             (self.sink)(Event::Chunk(chunk));
         }
         (self.sink)(Event::SystemTtsDone);
+        if gap {
+            self.start_refill();
+        }
+    }
+
+    /// The chunks of the next `name` message, which is then the one played
+    /// last; else those of the one played last.
+    fn take_gap_message(&self, name: &str) -> Option<Vec<ChunkEvent>> {
+        let mut ready = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
+        let mut played = self.played_messages.lock().expect("pregen mutex should not be poisoned");
+        match ready.remove(name) {
+            Some(message) => {
+                let chunks = message.chunks.clone();
+                played.insert(name.to_string(), message);
+                Some(chunks)
+            }
+            None => played.get(name).map(|m| m.chunks.clone()),
+        }
     }
 
     /// Generates and synthesizes each non-empty prompt in `prompts` in turn
     /// (keys are message names, e.g. `"greeting"`), storing the finished
     /// chunks for later replay by `play_system_message`, then calls
-    /// `on_done`. A stored message made from the same prompt and
-    /// `system_prompt` is kept as it is, until `discard_pregen_messages`. A
-    /// newer call, or a discard, cancels this one: it stops at the next
-    /// message and stores nothing more (`on_done` is still called). Runs on
-    /// its own thread, driving the VLM/TTS workers through their job queues
-    /// like everything else.
+    /// `on_done`. Gap messages are left to `refill_gap_messages`. A stored
+    /// message made from the same prompt and `system_prompt` is kept as it
+    /// is, until `discard_pregen_messages`. A newer call, or a discard,
+    /// cancels this one: it stops at the next message and stores nothing more
+    /// (`on_done` is still called). Runs on its own thread, driving the
+    /// VLM/TTS workers through their job queues like everything else.
     pub fn pregen_system_messages(
         self: Arc<Self>,
         prompts: HashMap<String, String>,
@@ -684,62 +922,176 @@ where
                 if self.pregen_epoch.load(Ordering::SeqCst) != epoch {
                     break;
                 }
-                if prompt.trim().is_empty() {
+                if is_gap_message(&name) || prompt.trim().is_empty() {
                     continue;
                 }
                 if is_current(&name, &prompt, &self.pregen_messages.lock().expect("pregen mutex should not be poisoned")) {
                     continue;
                 }
-                let (reply, rx) = mpsc::channel();
-                let job = VlmJob::Generate { prompt: prompt.clone(), system_prompt: Some(system_prompt.clone()), reply };
-                if self.vlm_tx.send(job).is_err() {
+                let Some(chunks) = self.make_message(&name, &prompt, &system_prompt, None) else {
                     continue;
-                }
-                let text = match rx.recv() {
-                    Ok(Ok(text)) if !text.is_empty() => text,
-                    Ok(Err(message)) => {
-                        log::warn!("System message generation for {name:?} failed: {message}");
-                        continue;
-                    }
-                    _ => continue,
                 };
-
-                let (reply, rx) = mpsc::channel();
-                if self.tts_tx.send(TtsJob::Collect { text, reply }).is_err() {
-                    continue;
-                }
-                match rx.recv() {
-                    Ok(Ok(chunks)) => {
-                        let message = PregenMessage { prompt, system_prompt: system_prompt.clone(), chunks };
-                        let mut stored = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
-                        if self.pregen_epoch.load(Ordering::SeqCst) == epoch {
-                            stored.insert(name, message);
-                        }
-                    }
-                    Ok(Err(message)) => log::warn!("System message synthesis for {name:?} failed: {message}"),
-                    Err(_) => {}
+                let message = PregenMessage { prompt, system_prompt: system_prompt.clone(), chunks };
+                let mut stored = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
+                if self.pregen_epoch.load(Ordering::SeqCst) == epoch {
+                    stored.insert(name, message);
                 }
             }
             on_done();
         });
     }
 
-    /// Drops the stored messages that no longer match `prompts` and
-    /// `system_prompt` (changed, blanked or no longer asked for), so a stale
-    /// clip can't be played. Returns whether any non-blank prompt is left
-    /// without its message, i.e. whether `pregen_system_messages` has
-    /// anything to generate.
-    pub fn prune_pregen_messages(&self, prompts: &HashMap<String, String>, system_prompt: &str) -> bool {
-        let mut stored = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
-        stored.retain(|name, m| prompts.get(name).is_some_and(|prompt| m.prompt == *prompt && m.system_prompt == system_prompt));
-        prompts.iter().any(|(name, prompt)| !prompt.trim().is_empty() && !stored.contains_key(name))
+    /// Has the VLM write the message for `prompt` and the synthesizer speak
+    /// it, returning the chunks, or `None` if either failed (said in the log).
+    /// With `stale`, it is written as a [`BackgroundJob`]: by the second
+    /// describer if there is one, else by the VLM in the gaps between its
+    /// other jobs. Without it, the VLM writes it in its turn in the queue.
+    fn make_message(
+        &self,
+        name: &str,
+        prompt: &str,
+        system_prompt: &str,
+        stale: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Option<Vec<ChunkEvent>> {
+        let (reply, rx) = mpsc::channel();
+        let (prompt, system_prompt) = (prompt.to_string(), Some(system_prompt.to_string()));
+        match stale {
+            Some(stale) => {
+                let job = BackgroundJob { prompt, system_prompt, resume: vlm_describer::Resume::default(), stale, reply };
+                if self.background_describer.load(Ordering::SeqCst) {
+                    self.background_tx.send(BackgroundWorkerJob::Generate(job)).ok()?;
+                } else {
+                    self.vlm_tx.send(VlmJob::Background(job)).ok()?;
+                }
+            }
+            None => self.vlm_tx.send(VlmJob::Generate { prompt, system_prompt, reply }).ok()?,
+        }
+        let text = match rx.recv() {
+            Ok(Ok(text)) if !text.is_empty() => text,
+            Ok(Err(message)) => {
+                if message != SUPERSEDED {
+                    log::warn!("System message generation for {name:?} failed: {message}");
+                }
+                return None;
+            }
+            _ => return None,
+        };
+
+        let (reply, rx) = mpsc::channel();
+        self.tts_tx.send(TtsJob::Collect { text, reply }).ok()?;
+        match rx.recv() {
+            Ok(Ok(chunks)) => Some(chunks),
+            Ok(Err(message)) => {
+                log::warn!("System message synthesis for {name:?} failed: {message}");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
-    /// Forgets every pre-generated message and cancels a pre-generation in
-    /// progress, so the next `pregen_system_messages` generates them all.
+    /// Tells the pipeline what the gap messages (see [`GAP_MESSAGES`]) are
+    /// made from, and has them made, in the gaps between the VLM's other jobs:
+    /// the ones that are missing now, and each one again after it has been
+    /// played. Call `prune_pregen_messages` with the same prompts first, which
+    /// drops the messages the new prompts made out of date. Changed prompts
+    /// cancel a generation under way. Returns at once.
+    pub fn refill_gap_messages(self: &Arc<Self>, prompts: &HashMap<String, String>, system_prompt: &str) {
+        let new = GapSpec {
+            prompts: prompts.iter().filter(|(name, _)| is_gap_message(name)).map(|(n, p)| (n.clone(), p.clone())).collect(),
+            system_prompt: system_prompt.to_string(),
+        };
+        {
+            let mut spec = self.gap_spec.lock().expect("gap spec mutex should not be poisoned");
+            if spec.as_ref() != Some(&new) {
+                self.gap_epoch.fetch_add(1, Ordering::SeqCst);
+                *spec = Some(new);
+            }
+        }
+        self.start_refill();
+    }
+
+    /// Starts the thread that makes the missing gap messages, unless one is
+    /// running, in which case that one is asked to look again when it is done.
+    fn start_refill(self: &Arc<Self>) {
+        self.refill_requests.fetch_add(1, Ordering::SeqCst);
+        if self.refilling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            let requests = this.refill_requests.load(Ordering::SeqCst);
+            this.refill_pass();
+            this.refilling.store(false, Ordering::SeqCst);
+            // A request that came in during the pass may have found the flag
+            // set and left the work to this thread.
+            if this.refill_requests.load(Ordering::SeqCst) == requests || this.refilling.swap(true, Ordering::SeqCst) {
+                break;
+            }
+        });
+    }
+
+    /// Makes each gap message that has a prompt and is not ready, once (one
+    /// that fails is left for the next request).
+    fn refill_pass(&self) {
+        let (spec, epoch) = {
+            let spec = self.gap_spec.lock().expect("gap spec mutex should not be poisoned");
+            match spec.as_ref() {
+                Some(spec) => (spec.clone(), self.gap_epoch.load(Ordering::SeqCst)),
+                None => return,
+            }
+        };
+        for name in GAP_MESSAGES {
+            if self.gap_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            let Some(prompt) = spec.prompts.get(name).filter(|prompt| !prompt.trim().is_empty()) else {
+                continue;
+            };
+            let ready = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
+            let is_ready = ready.get(name).is_some_and(|m| m.prompt == *prompt && m.system_prompt == spec.system_prompt);
+            drop(ready);
+            if is_ready {
+                continue;
+            }
+            let stale: Box<dyn Fn() -> bool + Send + Sync> = {
+                let gap_epoch = Arc::clone(&self.gap_epoch);
+                Box::new(move || gap_epoch.load(Ordering::SeqCst) != epoch)
+            };
+            let Some(chunks) = self.make_message(name, prompt, &spec.system_prompt, Some(stale)) else {
+                continue;
+            };
+            let mut stored = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
+            if self.gap_epoch.load(Ordering::SeqCst) == epoch {
+                let message = PregenMessage { prompt: prompt.clone(), system_prompt: spec.system_prompt.clone(), chunks };
+                stored.insert(name.to_string(), message);
+            }
+        }
+    }
+
+    /// Drops the stored messages that no longer match `prompts` and
+    /// `system_prompt` (changed, blanked or no longer asked for), so a stale
+    /// clip can't be played. Returns whether any non-blank prompt of an
+    /// up-front message (not a gap message) is left without its message, i.e.
+    /// whether `pregen_system_messages` has anything to generate.
+    pub fn prune_pregen_messages(&self, prompts: &HashMap<String, String>, system_prompt: &str) -> bool {
+        let current = |name: &String, m: &PregenMessage| {
+            prompts.get(name).is_some_and(|prompt| m.prompt == *prompt && m.system_prompt == system_prompt)
+        };
+        let mut stored = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
+        stored.retain(|name, m| current(name, m));
+        self.played_messages.lock().expect("pregen mutex should not be poisoned").retain(|name, m| current(name, m));
+        prompts.iter().any(|(name, prompt)| !is_gap_message(name) && !prompt.trim().is_empty() && !stored.contains_key(name))
+    }
+
+    /// Forgets every pre-generated message and cancels a pre-generation (and
+    /// the making of a gap message) in progress, so the next
+    /// `pregen_system_messages` generates them all.
     pub fn discard_pregen_messages(&self) {
         self.pregen_epoch.fetch_add(1, Ordering::SeqCst);
+        self.gap_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.gap_spec.lock().expect("gap spec mutex should not be poisoned") = None;
         self.pregen_messages.lock().expect("pregen mutex should not be poisoned").clear();
+        self.played_messages.lock().expect("pregen mutex should not be poisoned").clear();
     }
 
     /// Blocks until every job sent to the VLM worker before this call has
@@ -781,6 +1133,10 @@ mod tests {
         saw_cancel: Arc<AtomicBool>,
         /// The `user_text` of each `describe` call, in order.
         seen_user_text: Arc<Mutex<Vec<Option<String>>>>,
+        /// How many of the next `generate` calls run, like a model
+        /// generating tokens, until their cancel function fires (signalling
+        /// `started` first).
+        hanging_generates: Arc<AtomicU64>,
     }
 
     impl FakeDescriber {
@@ -792,6 +1148,7 @@ mod tests {
                 started: None,
                 saw_cancel: Arc::new(AtomicBool::new(false)),
                 seen_user_text: Arc::new(Mutex::new(Vec::new())),
+                hanging_generates: Arc::new(AtomicU64::new(0)),
             }
         }
 
@@ -850,8 +1207,28 @@ mod tests {
             self.reply.clone()
         }
 
-        async fn generate(&mut self, _prompt: &str, _system_prompt: Option<&str>) -> Result<String, String> {
+        async fn generate(
+            &mut self,
+            _prompt: &str,
+            _system_prompt: Option<&str>,
+            cancel: vlm_describer::CancelFn<'_>,
+            _resume: &mut vlm_describer::Resume,
+        ) -> Result<String, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.hanging_generates.load(Ordering::SeqCst) > 0 {
+                self.hanging_generates.fetch_sub(1, Ordering::SeqCst);
+                if let Some(started) = &self.started {
+                    let _ = started.send(());
+                }
+                let give_up = Instant::now() + Duration::from_secs(5);
+                while !cancel() {
+                    if Instant::now() > give_up {
+                        return Ok("the cancel function never fired".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Err("cancelled".to_string());
+            }
             self.reply.clone()
         }
 
@@ -1503,7 +1880,7 @@ mod tests {
     #[test]
     fn play_system_message_with_no_stored_message_just_sends_system_tts_done() {
         let (sink, events) = capturing_sink();
-        let pipeline = new_pipeline(sink);
+        let pipeline = Arc::new(new_pipeline(sink));
 
         pipeline.play_system_message("never-pregenerated");
 
@@ -1519,16 +1896,18 @@ mod tests {
         pipeline.set_describer(Some(FakeDescriber::err("no model")));
         pipeline.set_synthesizer(Some(FakeSynthesizer::empty()));
 
-        let (done_tx, done_rx) = mpsc::channel();
-        let prompts = HashMap::from([
-            ("greeting".to_string(), "  ".to_string()), // blank: skipped before even asking the VLM
-            ("farewell".to_string(), "say bye".to_string()), // VLM fails: skipped
-        ]);
-        Arc::clone(&pipeline).pregen_system_messages(prompts, "be nice".to_string(), move || {
-            let _ = done_tx.send(());
-        });
-        done_rx.recv_timeout(Duration::from_secs(2)).expect("pregen should finish");
+        let pregen = |greeting: &str| {
+            let (done_tx, done_rx) = mpsc::channel();
+            let prompts = HashMap::from([("greeting".to_string(), greeting.to_string())]);
+            Arc::clone(&pipeline).pregen_system_messages(prompts, "be nice".to_string(), move || {
+                let _ = done_tx.send(());
+            });
+            done_rx.recv_timeout(Duration::from_secs(2)).expect("pregen should finish");
+        };
 
+        pregen("  "); // blank: skipped before even asking the VLM
+        assert!(pipeline.pregen_messages.lock().unwrap().is_empty());
+        pregen("say hi"); // the VLM fails: skipped
         assert!(pipeline.pregen_messages.lock().unwrap().is_empty());
     }
 
@@ -1541,40 +1920,195 @@ mod tests {
         pipeline.set_describer(Some(describer));
         pipeline.set_synthesizer(Some(FakeSynthesizer::with_chunks(vec!["hi there"])));
 
-        let pregen = |greeting: &str, farewell: &str, system_prompt: &str| {
+        // The farewell is always asked for too: a gap message, so never made here.
+        let prompts = |greeting: &str| {
+            HashMap::from([("greeting".to_string(), greeting.to_string()), ("farewell".to_string(), "say bye".to_string())])
+        };
+        let pregen = |greeting: &str, system_prompt: &str| {
             let (done_tx, done_rx) = mpsc::channel();
-            let prompts = HashMap::from([
-                ("greeting".to_string(), greeting.to_string()),
-                ("farewell".to_string(), farewell.to_string()),
-            ]);
-            Arc::clone(&pipeline).pregen_system_messages(prompts, system_prompt.to_string(), move || {
+            Arc::clone(&pipeline).pregen_system_messages(prompts(greeting), system_prompt.to_string(), move || {
                 let _ = done_tx.send(());
             });
             done_rx.recv_timeout(Duration::from_secs(2)).expect("pregen should finish");
             calls.load(Ordering::SeqCst)
         };
 
-        assert_eq!(pregen("say hi", "say bye", "be nice"), 2, "first run generates both");
-        assert_eq!(pregen("say hi", "say bye", "be nice"), 2, "nothing changed: nothing generated");
-        assert_eq!(pregen("say hello", "say bye", "be nice"), 3, "only the greeting changed");
-        assert_eq!(pregen("say hello", "  ", "be nice"), 3, "a blanked prompt is dropped, not generated");
-        assert!(!pipeline.pregen_messages.lock().unwrap().contains_key("farewell"));
-        assert_eq!(pregen("say hello", "say bye", "be kind"), 5, "a new system prompt changes every message");
+        assert_eq!(pregen("say hi", "be nice"), 1, "first run generates the greeting only");
+        assert_eq!(pregen("say hi", "be nice"), 1, "nothing changed: nothing generated");
+        assert_eq!(pregen("say hello", "be nice"), 2, "the greeting changed");
+        assert_eq!(pregen("  ", "be nice"), 2, "a blanked prompt is dropped, not generated");
+        assert!(!pipeline.pregen_messages.lock().unwrap().contains_key("greeting"));
+        assert_eq!(pregen("say hello", "be kind"), 3, "a new system prompt changes every message");
 
         pipeline.discard_pregen_messages(); // a new avatar model, even with identical prompts
-        assert_eq!(pregen("say hello", "say bye", "be kind"), 7, "after a discard everything is generated again");
+        assert_eq!(pregen("say hello", "be kind"), 4, "after a discard everything is generated again");
 
-        let prompts = |greeting: &str, farewell: &str| {
-            HashMap::from([("greeting".to_string(), greeting.to_string()), ("farewell".to_string(), farewell.to_string())])
-        };
-        let stored = |name: &str| pipeline.pregen_messages.lock().unwrap().contains_key(name);
-        assert!(!pipeline.prune_pregen_messages(&prompts("say hello", "say bye"), "be kind"), "nothing to generate");
-        assert!(stored("greeting") && stored("farewell"));
-        assert!(pipeline.prune_pregen_messages(&prompts("say hi", "say bye"), "be kind"), "a prompt changed");
-        assert!(!stored("greeting") && stored("farewell"), "only the stale message is dropped");
-        assert!(!pipeline.prune_pregen_messages(&prompts(" ", "say bye"), "be kind"), "a blanked prompt needs no generation");
-        assert!(pipeline.prune_pregen_messages(&prompts("say hi", "say bye"), "be nice"), "the system prompt changed");
-        assert!(!stored("farewell"));
+        let stored = || pipeline.pregen_messages.lock().unwrap().contains_key("greeting");
+        assert!(!pipeline.prune_pregen_messages(&prompts("say hello"), "be kind"), "nothing to generate");
+        assert!(stored());
+        assert!(pipeline.prune_pregen_messages(&prompts("say hi"), "be kind"), "a prompt changed");
+        assert!(!stored(), "the stale message is dropped");
+        assert_eq!(pregen("say hi", "be kind"), 5);
+        assert!(!pipeline.prune_pregen_messages(&prompts(" "), "be kind"), "a blanked prompt needs no generation");
+        assert!(!stored());
+        assert_eq!(pregen("say hi", "be kind"), 6);
+        assert!(pipeline.prune_pregen_messages(&prompts("say hi"), "be nice"), "the system prompt changed");
+        assert!(!stored());
+    }
+
+    /// A pipeline with a describer that writes "bored text" and a synthesizer
+    /// that speaks it (once: see `FakeSynthesizer::synthesize`), and the
+    /// describer's `calls`, `hanging_generates` and `started` signal.
+    #[allow(clippy::type_complexity)]
+    fn gap_pipeline() -> (Arc<Pipeline<FakeDescriber, FakeSynthesizer>>, Arc<Mutex<Vec<Event>>>, Arc<AtomicU64>, Arc<AtomicU64>, mpsc::Receiver<()>) {
+        let (sink, events) = capturing_sink();
+        let pipeline = Arc::new(new_pipeline(sink));
+        let (mut describer, started) = FakeDescriber::until_cancelled();
+        describer.reply = Ok("bored text".to_string());
+        let calls = Arc::clone(&describer.calls);
+        let hanging = Arc::clone(&describer.hanging_generates);
+        pipeline.set_describer(Some(describer));
+        pipeline.set_synthesizer(Some(FakeSynthesizer::with_chunks(vec!["bored text"])));
+        (pipeline, events, calls, hanging, started)
+    }
+
+    fn gap_prompts(lonely: &str) -> HashMap<String, String> {
+        HashMap::from([
+            ("greeting".to_string(), "say hi".to_string()),
+            ("farewell".to_string(), " ".to_string()),
+            ("lonely".to_string(), lonely.to_string()),
+        ])
+    }
+
+    fn ready_prompt(pipeline: &Pipeline<FakeDescriber, FakeSynthesizer>, name: &str) -> Option<String> {
+        pipeline.pregen_messages.lock().unwrap().get(name).map(|m| m.prompt.clone())
+    }
+
+    #[test]
+    fn a_gap_message_is_made_in_the_gap_played_and_made_again() {
+        let (pipeline, events, calls, _hanging, _started) = gap_pipeline();
+
+        pipeline.refill_gap_messages(&gap_prompts("feel lonely"), "be nice");
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the blank farewell and the greeting are not made");
+        assert_eq!(ready_prompt(&pipeline, "farewell"), None);
+        assert_eq!(ready_prompt(&pipeline, "greeting"), None);
+
+        events.lock().unwrap().clear();
+        pipeline.play_system_message("lonely");
+        {
+            let events = events.lock().unwrap();
+            assert!(matches!(&events[0], Event::Chunk(c) if c.text == "bored text"));
+            assert!(matches!(events[1], Event::SystemTtsDone));
+        }
+        // Used up, and a new one is made.
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_gap_message_that_is_not_ready_plays_the_last_one_and_makes_way_for_other_jobs() {
+        let (pipeline, events, calls, hanging, started) = gap_pipeline();
+        pipeline.refill_gap_messages(&gap_prompts("feel lonely"), "be nice");
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+
+        // Playing it uses it up; the next one is slow in the making.
+        hanging.store(1, Ordering::SeqCst);
+        pipeline.play_system_message("lonely");
+        started.recv_timeout(Duration::from_secs(2)).expect("the next message should be under way");
+        assert_eq!(ready_prompt(&pipeline, "lonely"), None);
+
+        // Not ready: the one played last is played again.
+        events.lock().unwrap().clear();
+        pipeline.play_system_message("lonely");
+        assert!(matches!(&events.lock().unwrap()[0], Event::Chunk(c) if c.text == "bored text"));
+
+        // Another job does not wait for it, and it is started again after.
+        let asked = Instant::now();
+        pipeline.flush_vlm();
+        assert!(asked.elapsed() < Duration::from_secs(2), "the job waited for the background generation");
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the first, the one that made way, and its restart");
+    }
+
+    #[test]
+    fn a_gap_message_that_was_never_made_plays_nothing() {
+        let (pipeline, events, _calls, _hanging, _started) = gap_pipeline();
+
+        pipeline.play_system_message("farewell");
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], Event::SystemTtsDone));
+    }
+
+    #[test]
+    fn changed_prompts_drop_the_gap_message_under_way_and_make_it_from_the_new_ones() {
+        let (pipeline, _events, _calls, hanging, started) = gap_pipeline();
+        hanging.store(1, Ordering::SeqCst);
+        pipeline.refill_gap_messages(&gap_prompts("feel lonely"), "be nice");
+        started.recv_timeout(Duration::from_secs(2)).expect("the message should be under way");
+
+        pipeline.refill_gap_messages(&gap_prompts("feel sad"), "be nice");
+
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+        assert_eq!(ready_prompt(&pipeline, "lonely").as_deref(), Some("feel sad"));
+    }
+
+    #[test]
+    fn with_a_second_describer_the_gap_messages_are_made_there_and_not_by_the_vlm() {
+        let (pipeline, _events, vlm_calls, _hanging, _started) = gap_pipeline();
+        let second = FakeDescriber::ok("bored text");
+        let second_calls = Arc::clone(&second.calls);
+        pipeline.set_background_describer(Some(second));
+
+        pipeline.refill_gap_messages(&gap_prompts("feel lonely"), "be nice");
+
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(vlm_calls.load(Ordering::SeqCst), 0);
+
+        // Without it, the VLM makes them again.
+        pipeline.set_background_describer(None);
+        pipeline.play_system_message("lonely");
+        wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(vlm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_job_for_the_vlm_does_not_stop_the_second_describer() {
+        let (pipeline, _events, _vlm_calls, _hanging, _started) = gap_pipeline();
+        let (second, started) = FakeDescriber::until_cancelled();
+        let second_calls = Arc::clone(&second.calls);
+        second.hanging_generates.store(1, Ordering::SeqCst);
+        pipeline.set_background_describer(Some(second));
+        pipeline.refill_gap_messages(&gap_prompts("feel lonely"), "be nice");
+        started.recv_timeout(Duration::from_secs(2)).expect("the message should be under way");
+
+        pipeline.flush_vlm();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Stopped and started again, it would have been called a second time.
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ready_prompt(&pipeline, "lonely"), None);
+
+        pipeline.discard_pregen_messages(); // ends the generation
+        wait_until(|| !pipeline.refilling.load(Ordering::SeqCst), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn discarding_drops_the_gap_message_under_way() {
+        let (pipeline, _events, _calls, hanging, started) = gap_pipeline();
+        hanging.store(1, Ordering::SeqCst);
+        pipeline.refill_gap_messages(&gap_prompts("feel lonely"), "be nice");
+        started.recv_timeout(Duration::from_secs(2)).expect("the message should be under way");
+
+        pipeline.discard_pregen_messages();
+
+        wait_until(|| !pipeline.refilling.load(Ordering::SeqCst), Duration::from_secs(2));
+        assert!(pipeline.pregen_messages.lock().unwrap().is_empty());
+        pipeline.flush_vlm(); // the worker is free again
     }
 
     #[test]

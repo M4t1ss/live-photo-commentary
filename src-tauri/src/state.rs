@@ -624,8 +624,11 @@ impl AppState {
         Ok((active, fields))
     }
 
-    /// Generates and synthesizes the greeting/farewell/lonely messages if
-    /// both models are ready and at least one of them has text.
+    /// Generates and synthesizes the greeting if both models are ready and it
+    /// has text, which the cycle waits for. The farewell and lonely messages
+    /// are not waited for: they are made afterwards, in the gaps between the
+    /// VLM's other jobs, and again after each use (see
+    /// [`Pipeline::refill_gap_messages`]).
     pub fn trigger_pregen(self: &Arc<Self>) {
         if !(self.vlm_ready.load(Ordering::SeqCst) && self.tts_ready.load(Ordering::SeqCst)) {
             return;
@@ -639,6 +642,7 @@ impl AppState {
             if !self.system_messages_ready.swap(true, Ordering::SeqCst) {
                 self.send_ready_state();
             }
+            self.pipeline.refill_gap_messages(&prompts, &system_prompt);
             return;
         }
         self.system_messages_ready.store(false, Ordering::SeqCst);
@@ -647,12 +651,14 @@ impl AppState {
         self.send_ready_state();
 
         let this = Arc::clone(self);
-        Arc::clone(&self.pipeline).pregen_system_messages(prompts, system_prompt, move || {
+        Arc::clone(&self.pipeline).pregen_system_messages(prompts.clone(), system_prompt.clone(), move || {
             if !this.pregen_sequencer.is_current(seq) {
                 return;
             }
             this.system_messages_ready.store(true, Ordering::SeqCst);
             this.send_ready_state();
+            // Only now, so that making them does not hold up the start.
+            this.pipeline.refill_gap_messages(&prompts, &system_prompt);
         });
     }
 
@@ -702,6 +708,14 @@ impl AppState {
         match build_describer(&cfg, &self.catalogue, progress, notice, crate::gpu::gpu_layers()).await {
             Ok(describer) => {
                 self.set_describer_blocking(Some(describer)).await;
+                // A remote provider can write the farewell and lonely messages
+                // while it describes; a local model cannot (see
+                // `Pipeline::set_background_describer`).
+                let background = match cfg.vlm_provider.as_deref() {
+                    Some("local") => None,
+                    _ => build_cloud_backend(&cfg).ok().map(vlm_describer::Describer::new),
+                };
+                self.set_background_describer_blocking(background).await;
                 self.apply_active_promptset_to_describer();
                 self.vlm_ready.store(true, Ordering::SeqCst);
                 self.send(Event::ModelReady { model: ModelKind::Vlm });
@@ -829,6 +843,11 @@ impl AppState {
     async fn set_describer_blocking(&self, describer: Option<vlm_describer::Describer>) {
         let pipeline = Arc::clone(&self.pipeline);
         let _ = tokio::task::spawn_blocking(move || pipeline.set_describer(describer)).await;
+    }
+
+    async fn set_background_describer_blocking(&self, describer: Option<vlm_describer::Describer>) {
+        let pipeline = Arc::clone(&self.pipeline);
+        let _ = tokio::task::spawn_blocking(move || pipeline.set_background_describer(describer)).await;
     }
 
     async fn set_synthesizer_blocking(&self, synthesizer: Option<KokoroSynthesizer>) {
@@ -1056,6 +1075,57 @@ model runs on: {:?}", vlm_describer::preferred_gpu(&devices));
             println!("{name} ({:.1}s): {comment}", start.elapsed().as_secs_f64());
             previous = Some(image);
         }
+    }
+
+    /// Greedy sampling makes a reply repeatable (checked), so one that is
+    /// cancelled after a few tokens and then carried on (`generate_resumable`)
+    /// must keep what it had and continue as the uninterrupted one does. Not
+    /// word for word to the end: the tokens written so far go back in as one
+    /// batch, and llama.cpp's batched and one-at-a-time decodes differ in the
+    /// last digits, which can tip a near-tie between two words. A wrong
+    /// position would spoil the text right after the cut instead. Loads
+    /// `LOCAL_MODEL` (default `google/gemma-4-E2B-it`) on the CPU unless
+    /// `GPU_LAYERS` says otherwise.
+    /// `cargo test -p app --lib -- --ignored --nocapture real_local_generation`
+    #[tokio::test]
+    #[ignore]
+    async fn real_local_generation_carries_on_where_it_was_cancelled() {
+        let model = std::env::var("LOCAL_MODEL").unwrap_or_else(|_| "google/gemma-4-E2B-it".to_string());
+        vlm_describer::load_backends(None);
+        let gpu_layers = std::env::var("GPU_LAYERS").map_or(0, |v| v.parse().expect("GPU_LAYERS"));
+        let catalogue = Catalogue::parse(include_str!("../vlm_models.yaml")).unwrap();
+        let cfg = Config {
+            vlm_provider: Some("local".to_string()),
+            vlm_model: Some(model),
+            vlm_model_overrides: Some(r#"{"generation_kwargs": {"temperature": 0.0, "top_k": 1, "max_new_tokens": 60}}"#.to_string()),
+            ..Config::default()
+        };
+        let progress: vlm_describer::DownloadProgress = Arc::new(|file, done, total| eprintln!("downloading {file}: {done}/{total}"));
+        let notice: vlm_describer::Notice = Arc::new(|message| println!("notice: {message}"));
+        let describer = build_describer(&cfg, &catalogue, progress, notice, gpu_layers).await.expect("load the model");
+        let prompt = "Give a single short sentence expressing that you are bored waiting for the user.";
+
+        let whole = describer.generate(prompt, None).await.expect("generate");
+        println!("in one go: {whole}");
+        assert_eq!(describer.generate(prompt, None).await.expect("generate"), whole, "greedy sampling should repeat");
+
+        // The cancel function is asked twice before the first token (before and
+        // after the prompt is evaluated), then once before each.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let cancel = || asked.fetch_add(1, Ordering::SeqCst) >= 2 + 6;
+        let mut resume = vlm_describer::Resume::default();
+        let stopped = describer.generate_resumable(prompt, None, &cancel, &mut resume).await;
+        assert!(matches!(stopped, Err(vlm_describer::Error::Cancelled)), "should have been cancelled: {stopped:?}");
+        println!("stopped after {} tokens", resume.tokens_so_far());
+        assert_eq!(resume.tokens_so_far(), 6);
+
+        let rest = describer.generate_resumable(prompt, None, &|| false, &mut resume).await.expect("carry on");
+        println!("carried on: {rest}");
+        let same = whole.chars().zip(rest.chars()).take_while(|(a, b)| a == b).count();
+        println!("the same for {same} characters");
+        // Six tokens are about 20 characters; it has to go well past them.
+        assert!(same >= 40, "the carried-on text should follow the uninterrupted one well past the cut");
+        assert_eq!(resume.tokens_so_far(), 0, "a finished reply leaves nothing to carry on from");
     }
 
     #[test]
