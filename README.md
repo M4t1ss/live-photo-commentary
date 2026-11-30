@@ -106,7 +106,7 @@ The AppImage has the same layout as the deb, inside the mounted image. The insta
 | **Settings** | Config: `settings.json` | Also holds your API keys. API keys are stored as plain text. |
 | Window position and size | Config: `.window-state.json` | Written when the app exits normally. |
 | **Promptsets** | Data: `prompts/*.yaml` | |
-| **Uploaded avatar models** | Data: `user_models/` | |
+| **Uploaded avatar models** | Data: `user_models/` | `<name>.glb`, and `<name>.yaml` if one was dropped with it |
 | **Optional CUDA backend** | Data: `backends/cuda/<app version>/` | `ggml-cuda.dll` (or `libggml-cuda.so`) and NVIDIA's cuBLAS libraries, about 600 MB. A backend for another version is deleted at start. Temporary files while it downloads: `download.zip`, `unpacking/`, and `remove-on-start` after "Remove" while it is loaded. |
 | Screenshot files (WSL) | Data: `frames/` | Created always, used only under WSL. |
 | Log file | Logs: `Interactive Live Commentary Assistant.log` | Every line is written twice, a known quirk. |

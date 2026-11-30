@@ -2098,17 +2098,26 @@ document.addEventListener("drop", async (e) => {
   e.preventDefault();
   _dragDepth = 0;
   dropOverlay.classList.add("hidden");
-  const files = [...(e.dataTransfer.files ?? [])].filter(f => /\.(glb|vrm)$/i.test(f.name));
+  // A .yaml is the configuration of the model with the same name (bones, animations, ...).
+  // Models go first, so one dropped together with its configuration is there to receive it.
+  const isConfig = (f) => /\.ya?ml$/i.test(f.name);
+  const files = [...(e.dataTransfer.files ?? [])]
+    .filter(f => /\.(glb|vrm|ya?ml)$/i.test(f.name))
+    .sort((a, b) => isConfig(a) - isConfig(b));
   if (!files.length) return;
-  for (const file of files) await _uploadModelFile(file);
+  await _uploadModelFiles(files);
 });
 
-async function _uploadModelFile(file) {
-  setPhase(`Uploading ${file.name}…`, "up");
+// Uploads the files in order, makes the last one's model the active one and reloads once.
+async function _uploadModelFiles(files) {
   try {
-    const data = await invoke("upload_model", await file.arrayBuffer(), {
-      headers: { "X-Filename": file.name },
-    });
+    let data = null;
+    for (const file of files) {
+      setPhase(`Uploading ${file.name}…`, "up");
+      data = await invoke("upload_model", await file.arrayBuffer(), {
+        headers: { "X-Filename": file.name },
+      });
+    }
     avatarModelNames = _toModelCandidates(data.names ?? []);
     await invoke("set_config", { data: { active_model: data.name }, persist: true });
     setPhase("Reloading for new model…", "up");

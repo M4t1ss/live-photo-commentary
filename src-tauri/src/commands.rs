@@ -232,7 +232,7 @@ pub fn upload_model(request: tauri::ipc::Request<'_>, state: State<'_, Arc<AppSt
         tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
         _ => return Err("expected a raw request body".to_string()),
     };
-    let name = state.avatar_models().save_user_model(&filename, body)?;
+    let name = state.avatar_models().save_upload(&filename, body)?;
     let names = state.avatar_models().list_names();
     Ok(UploadPayload { name, names })
 }

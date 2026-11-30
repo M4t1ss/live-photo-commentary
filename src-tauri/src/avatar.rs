@@ -52,10 +52,41 @@ impl AvatarModels {
     /// stem to `[A-Za-z0-9_-]`. Returns the model name (`user/<stem>`).
     pub fn save_user_model(&self, filename: &str, data: &[u8]) -> Result<String, String> {
         std::fs::create_dir_all(&self.user_dir).map_err(|e| e.to_string())?;
-        let stem = Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-        let stem = sanitize_stem(stem);
+        let stem = user_stem(filename);
         std::fs::write(self.user_dir.join(format!("{stem}.glb")), data).map_err(|e| e.to_string())?;
         Ok(format!("user/{stem}"))
+    }
+
+    /// Stores the configuration of a user model as `<stem>.yaml`, next to its
+    /// `<stem>.glb`, which must exist already (the stem is sanitized as for the
+    /// model, so `My Model.vrm` and `My Model.yaml` belong together). Refuses
+    /// anything that is not a YAML mapping, so a typo cannot leave a model that
+    /// fails to load. Returns the model name (`user/<stem>`).
+    pub fn save_user_yaml(&self, filename: &str, data: &[u8]) -> Result<String, String> {
+        let stem = user_stem(filename);
+        if !self.user_dir.join(format!("{stem}.glb")).exists() {
+            return Err(format!(
+                "There is no model \"{stem}\" to give this configuration to; drop the .glb or .vrm file with it"
+            ));
+        }
+        let text = std::str::from_utf8(data).map_err(|_| "The configuration is not UTF-8 text".to_string())?;
+        let value: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(text).map_err(|e| format!("The configuration is not valid YAML: {e}"))?;
+        if !value.is_mapping() {
+            return Err("The configuration must be a YAML mapping (key: value lines)".to_string());
+        }
+        std::fs::write(self.user_dir.join(format!("{stem}.yaml")), data).map_err(|e| e.to_string())?;
+        Ok(format!("user/{stem}"))
+    }
+
+    /// What `upload_model` stores: a `.yaml`/`.yml` file is a model's
+    /// configuration, anything else is a model.
+    pub fn save_upload(&self, filename: &str, data: &[u8]) -> Result<String, String> {
+        let is_yaml = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+        if is_yaml { self.save_user_yaml(filename, data) } else { self.save_user_model(filename, data) }
     }
 
     /// The keys of the resolved YAML's `tags` mapping; `[]` if there is none.
@@ -119,6 +150,11 @@ fn glb_stems(dir: &Path) -> Vec<String> {
         .collect();
     stems.sort();
     stems
+}
+
+/// The name a user file is stored under: its stem, sanitized.
+fn user_stem(filename: &str) -> String {
+    sanitize_stem(Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or("model"))
 }
 
 /// Replaces every character outside `[A-Za-z0-9_-]` with `_`.
@@ -299,6 +335,43 @@ mod tests {
         let name = models.save_user_model("My Model! (v2).glb", b"glb-bytes").unwrap();
         assert_eq!(name, "user/My_Model___v2_");
         assert_eq!(std::fs::read(user_dir.join("My_Model___v2_.glb")).unwrap(), b"glb-bytes");
+        std::fs::remove_dir_all(model_dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_dropped_yaml_becomes_the_configuration_of_the_model_with_the_same_name() {
+        let (model_dir, user_dir) = temp_dirs("upload-yaml");
+        std::fs::write(model_dir.join("model.yaml"), "neck_bone: default_neck\n").unwrap();
+        let models = AvatarModels::new(model_dir.clone(), user_dir.clone()).unwrap();
+
+        // The model first, as the page sends them, then its configuration; `.yml` and a
+        // name with characters that get sanitized pair up like the model's own.
+        assert_eq!(models.save_upload("My Model! (v2).vrm", b"glb-bytes").unwrap(), "user/My_Model___v2_");
+        let yaml = "neck_bone: my_neck\nanimations:\n  idle: Idle\n";
+        assert_eq!(models.save_upload("My Model! (v2).YML", yaml.as_bytes()).unwrap(), "user/My_Model___v2_");
+
+        let config = models.model_config("user/My_Model___v2_").unwrap();
+        assert_eq!(config["neckBone"], serde_json::json!("my_neck"));
+        assert_eq!(config["idleAnimation"], serde_json::json!("Idle"));
+        assert_eq!(models.list_names(), vec!["default", "user/My_Model___v2_"], "a yaml is not a model of its own");
+        std::fs::remove_dir_all(model_dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_yaml_is_refused_without_its_model_or_when_it_is_not_a_mapping() {
+        let (model_dir, user_dir) = temp_dirs("upload-yaml-refused");
+        let models = AvatarModels::new(model_dir.clone(), user_dir.clone()).unwrap();
+
+        let err = models.save_upload("ghost.yaml", b"neck_bone: x\n").unwrap_err();
+        assert!(err.contains("no model \"ghost\""), "{err}");
+        assert!(!user_dir.join("ghost.yaml").exists());
+
+        models.save_upload("real.glb", b"glb-bytes").unwrap();
+        models.save_upload("real.yaml", b"neck_bone: kept\n").unwrap();
+        assert!(models.save_upload("real.yaml", b"neck_bone: [unclosed\n").unwrap_err().contains("not valid YAML"));
+        assert!(models.save_upload("real.yaml", b"- just\n- a list\n").unwrap_err().contains("mapping"));
+        assert!(models.save_upload("real.yaml", &[0xff, 0xfe, 0x00]).unwrap_err().contains("UTF-8"));
+        assert_eq!(std::fs::read_to_string(user_dir.join("real.yaml")).unwrap(), "neck_bone: kept\n", "a refused file changes nothing");
         std::fs::remove_dir_all(model_dir.parent().unwrap()).ok();
     }
 
