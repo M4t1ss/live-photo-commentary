@@ -21,6 +21,7 @@ Installers for Windows (NSIS), macOS (dmg) and Linux (deb, AppImage) are built b
 
 - **Avatar model and animations are not included yet** (they are large files). Put your own model in `models/` when building, or upload one in Settings; the avatar needs one.
 - **GPU:** local models run on the GPU through Vulkan (Windows, Linux) or Metal (macOS), and on the CPU if there is none (much slower). On an NVIDIA card, Settings can download an optional CUDA backend (about 600 MB, from the GitHub release of the same version).
+- **macOS permissions:** the first time voice input opens the microphone (the Voice tab's level meter, or a cycle with voice input on), macOS asks for microphone access; screenshots need Screen Recording access in System Settings. The app is ad-hoc signed, so macOS may ask again after an update.
 - **From a version before 0.2.0** (the one with the Python backend): the first start offers to delete the old Python environment, which is several GB. Your settings, promptsets and uploaded models are kept.
 
 ## Using it
