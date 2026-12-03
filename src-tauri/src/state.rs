@@ -28,8 +28,8 @@ use crate::voice::live::VoiceHandle;
 /// The six fields pushed onto the live describer.
 const DESCRIBER_FIELDS: [&str; 6] =
     ["system_prompt", "prompt", "first_prompt", "history_prompt", "compact_prompt", "voice_prompt"];
-/// The three system-message prompts.
-const SYSTEM_MESSAGE_FIELDS: [&str; 3] = ["greeting_prompt", "farewell_prompt", "lonely_prompt"];
+/// The three system-message prompts and the list of acknowledgements.
+const SYSTEM_MESSAGE_FIELDS: [&str; 4] = ["greeting_prompt", "farewell_prompt", "lonely_prompt", "acknowledgements"];
 
 /// Which models a `set_config` call should reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,7 +208,7 @@ impl SessionState {
         self.sys_msg_override.clear();
     }
 
-    /// All nine fields as the Settings text boxes should show them: `base`
+    /// All ten fields as the Settings text boxes should show them: `base`
     /// with both ad-hoc overrides layered on top, tags left as written.
     pub fn displayed_fields(&self, base: &Promptset) -> Promptset {
         let mut fields = base.clone();
@@ -229,7 +229,7 @@ impl SessionState {
         fields.substitute_tags(tag_names)
     }
 
-    /// All nine fields, merged for pre-generation and tag-substituted. Every
+    /// All ten fields, merged for pre-generation and tag-substituted. Every
     /// field is substituted before the describer fields and the three message
     /// prompts are read from the result, so a custom greeting, farewell or
     /// lonely prompt that itself contains the tag placeholder gets it
@@ -256,19 +256,26 @@ fn apply_fields(target: &mut Promptset, values: &HashMap<String, String>) {
             "greeting_prompt" => target.greeting_prompt = value.clone(),
             "farewell_prompt" => target.farewell_prompt = value.clone(),
             "lonely_prompt" => target.lonely_prompt = value.clone(),
+            // The Settings text box, one acknowledgement per line.
+            "acknowledgements" => {
+                target.acknowledgements =
+                    value.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect()
+            }
             _ => {}
         }
     }
 }
 
 /// The three system-message prompts, keyed by name without the `_prompt`
-/// suffix, for
+/// suffix, and the acknowledgements as one line each (they are not prompts, but
+/// the pipeline keeps them with the gap messages), for
 /// [`crate::pipeline::Pipeline::pregen_system_messages`].
 pub fn system_message_prompts(fields: &Promptset) -> HashMap<String, String> {
     HashMap::from([
         ("greeting".to_string(), fields.greeting_prompt.clone()),
         ("farewell".to_string(), fields.farewell_prompt.clone()),
         ("lonely".to_string(), fields.lonely_prompt.clone()),
+        (crate::pipeline::ACKNOWLEDGEMENT.to_string(), fields.acknowledgements.join("\n")),
     ])
 }
 

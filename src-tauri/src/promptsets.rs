@@ -1,6 +1,7 @@
 //! Named promptsets: YAML files in a directory, each
 //! overriding some of the describer's prompt fields plus three
-//! system-message prompts (greeting, farewell, lonely).
+//! system-message prompts (greeting, farewell, lonely) and the fixed list of
+//! acknowledgements the avatar says when the user has finished speaking.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,10 @@ const DEFAULT_FAREWELL_PROMPT: &str =
 const DEFAULT_LONELY_PROMPT: &str =
     "Give a single short sentence expressing that you are bored waiting for the user.";
 
-/// All nine promptset fields, in the order `save` writes them in.
+/// The acknowledgements of the default promptset.
+const DEFAULT_ACKNOWLEDGEMENTS: [&str; 5] = ["Hmm?", "Hmm.", "Huh?", "Oh?", "Right."];
+
+/// All ten promptset fields, in the order `save` writes them in.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Promptset {
     pub system_prompt: String,
@@ -27,6 +31,9 @@ pub struct Promptset {
     pub greeting_prompt: String,
     pub farewell_prompt: String,
     pub lonely_prompt: String,
+    /// Short fixed replies, one of which is said (picked at random) when the
+    /// user has finished speaking. Empty: none is said.
+    pub acknowledgements: Vec<String>,
 }
 
 impl Default for Promptset {
@@ -42,6 +49,7 @@ impl Default for Promptset {
             greeting_prompt: DEFAULT_GREETING_PROMPT.to_string(),
             farewell_prompt: DEFAULT_FAREWELL_PROMPT.to_string(),
             lonely_prompt: DEFAULT_LONELY_PROMPT.to_string(),
+            acknowledgements: DEFAULT_ACKNOWLEDGEMENTS.iter().map(|a| a.to_string()).collect(),
         }
     }
 }
@@ -64,6 +72,13 @@ impl Promptset {
             greeting_prompt: get("greeting_prompt", d.greeting_prompt),
             farewell_prompt: get("farewell_prompt", d.farewell_prompt),
             lonely_prompt: get("lonely_prompt", d.lonely_prompt),
+            // Unlike the other fields, a missing (or empty, or not a list) one means none, not the
+            // default's: the default's acknowledgements are for the `default` promptset only.
+            acknowledgements: raw
+                .get("acknowledgements")
+                .and_then(|v| v.as_sequence())
+                .map(|items| items.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -88,6 +103,7 @@ impl Promptset {
             greeting_prompt: fill(&self.greeting_prompt),
             farewell_prompt: fill(&self.farewell_prompt),
             lonely_prompt: fill(&self.lonely_prompt),
+            acknowledgements: self.acknowledgements.clone(),
         }
     }
 }
@@ -210,6 +226,7 @@ mod tests {
         assert_eq!(p.greeting_prompt, DEFAULT_GREETING_PROMPT);
         assert_eq!(p.farewell_prompt, DEFAULT_FAREWELL_PROMPT);
         assert_eq!(p.lonely_prompt, DEFAULT_LONELY_PROMPT);
+        assert_eq!(p.acknowledgements, ["Hmm?", "Hmm.", "Huh?", "Oh?", "Right."]);
     }
 
     #[test]
@@ -243,6 +260,22 @@ mod tests {
         assert_eq!(loaded.greeting_prompt, DEFAULT_GREETING_PROMPT);
         // A promptset saved before voice input existed has no voice prompt.
         assert_eq!(loaded.voice_prompt, vlm_describer::DEFAULT_VOICE_PROMPT);
+        // Not filled in from the default: a promptset without them has none.
+        assert!(loaded.acknowledgements.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn acknowledgements_are_a_yaml_list_which_may_be_empty() {
+        let dir = temp_dir("acknowledgements");
+        std::fs::write(dir.join("some.yaml"), "acknowledgements:\n  - Mm-hm.\n  - Go on.\n").unwrap();
+        std::fs::write(dir.join("none.yaml"), "acknowledgements: []\n").unwrap();
+        std::fs::write(dir.join("missing.yaml"), "system_prompt: x\n").unwrap();
+        let sets = Promptsets::new(dir.clone()).unwrap();
+        assert_eq!(sets.load("some").unwrap().acknowledgements, ["Mm-hm.", "Go on."]);
+        assert!(sets.load("none").unwrap().acknowledgements.is_empty());
+        assert!(sets.load("missing").unwrap().acknowledgements.is_empty());
+        assert_eq!(sets.load(DEFAULT_NAME).unwrap().acknowledgements.len(), 5);
         std::fs::remove_dir_all(&dir).ok();
     }
 

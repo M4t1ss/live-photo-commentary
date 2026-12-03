@@ -35,7 +35,7 @@ Open Settings, choose a model provider and model (and enter an API key for a clo
 | Pre-screenshot delay | The countdown before each screenshot is taken |
 | Difference threshold, measure | How different a screenshot must be from the last one to be described (0 describes every one) |
 | History size | How many of its own earlier comments the model sees (0 for none) |
-| Promptset | The prompts: system, user, and the greeting, farewell and "lonely" lines |
+| Promptset | The prompts: system, user, and the greeting, farewell and "lonely" lines, and the short acknowledgements said when you have finished speaking |
 | Avatar model | Which model the avatar uses; models can be uploaded |
 
 Settings are saved in the app's config folder (`settings.json`); promptsets are YAML files in its data folder.

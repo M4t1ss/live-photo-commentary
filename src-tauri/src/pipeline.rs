@@ -497,7 +497,24 @@ struct PregenMessage {
 /// One that is not ready when its moment comes is replaced by the one played
 /// last, and by nothing if there is none. The greeting is not among them: it
 /// is made up front, and the cycle waits for it.
-const GAP_MESSAGES: [&str; 2] = ["farewell", "lonely"];
+///
+/// The acknowledgement, said when the user has finished speaking, is one of
+/// them, but is not written by the VLM: its "prompt" is the list of what it may
+/// be, one per line, and one is picked at random and only synthesized, and only
+/// once the response to the voice turn that used the last one is under way
+/// (see [`Pipeline::wait_until_quiet`]), so that making it never holds up that
+/// response. It is first, so that it does not wait for a slow generation of the
+/// others.
+const GAP_MESSAGES: [&str; 3] = [ACKNOWLEDGEMENT, "farewell", "lonely"];
+
+pub const ACKNOWLEDGEMENT: &str = "acknowledgement";
+
+/// One line of `list` (one acknowledgement per line), at random; `None` if
+/// there is none.
+fn pick_acknowledgement(list: &str) -> Option<String> {
+    let lines: Vec<&str> = list.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    (!lines.is_empty()).then(|| lines[fastrand::usize(..lines.len())].to_string())
+}
 
 fn is_gap_message(name: &str) -> bool {
     GAP_MESSAGES.contains(&name)
@@ -976,7 +993,12 @@ where
             }
             _ => return None,
         };
+        self.synthesize_collect(name, text)
+    }
 
+    /// Has the synthesizer speak `text`, returning the chunks, or `None` if it
+    /// failed (said in the log).
+    fn synthesize_collect(&self, name: &str, text: String) -> Option<Vec<ChunkEvent>> {
         let (reply, rx) = mpsc::channel();
         self.tts_tx.send(TtsJob::Collect { text, reply }).ok()?;
         match rx.recv() {
@@ -1053,11 +1075,19 @@ where
             if is_ready {
                 continue;
             }
-            let stale: Box<dyn Fn() -> bool + Send + Sync> = {
-                let gap_epoch = Arc::clone(&self.gap_epoch);
-                Box::new(move || gap_epoch.load(Ordering::SeqCst) != epoch)
+            let chunks = if name == ACKNOWLEDGEMENT {
+                if !self.wait_until_quiet(epoch) {
+                    return;
+                }
+                pick_acknowledgement(prompt).and_then(|text| self.synthesize_collect(name, text))
+            } else {
+                let stale: Box<dyn Fn() -> bool + Send + Sync> = {
+                    let gap_epoch = Arc::clone(&self.gap_epoch);
+                    Box::new(move || gap_epoch.load(Ordering::SeqCst) != epoch)
+                };
+                self.make_message(name, prompt, &spec.system_prompt, Some(stale))
             };
-            let Some(chunks) = self.make_message(name, prompt, &spec.system_prompt, Some(stale)) else {
+            let Some(chunks) = chunks else {
                 continue;
             };
             let mut stored = self.pregen_messages.lock().expect("pregen mutex should not be poisoned");
@@ -1066,6 +1096,25 @@ where
                 stored.insert(name.to_string(), message);
             }
         }
+    }
+
+    /// Waits until no voice turn is being gathered and the VLM worker has
+    /// handled everything it was given, which for a voice turn means its
+    /// response has been sent to the TTS worker. What is synthesized after that
+    /// queues behind the response and does not compete with its generation.
+    /// Returns `false` if the gap messages were discarded or changed meanwhile.
+    fn wait_until_quiet(&self, epoch: u64) -> bool {
+        while self.voice.lock().expect("voice mutex should not be poisoned").is_active() {
+            if self.gap_epoch.load(Ordering::SeqCst) != epoch {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let (ack, rx) = mpsc::channel();
+        if self.vlm_tx.send(VlmJob::Sync(ack)).is_ok() {
+            let _ = rx.recv();
+        }
+        self.gap_epoch.load(Ordering::SeqCst) == epoch
     }
 
     /// Drops the stored messages that no longer match `prompts` and
@@ -2029,6 +2078,75 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(2), "the job waited for the background generation");
         wait_until(|| ready_prompt(&pipeline, "lonely").is_some(), Duration::from_secs(2));
         assert_eq!(calls.load(Ordering::SeqCst), 3, "the first, the one that made way, and its restart");
+    }
+
+    #[test]
+    fn an_acknowledgement_is_only_synthesized_and_made_again_after_it_is_played() {
+        let (pipeline, events, calls, _hanging, _started) = gap_pipeline();
+        let mut prompts = gap_prompts(" ");
+        prompts.insert(ACKNOWLEDGEMENT.to_string(), "Hmm?\n\nOh?\n".to_string());
+
+        pipeline.refill_gap_messages(&prompts, "be nice");
+        wait_until(|| ready_prompt(&pipeline, ACKNOWLEDGEMENT).is_some(), Duration::from_secs(2));
+        assert_eq!(ready_prompt(&pipeline, ACKNOWLEDGEMENT).as_deref(), Some("Hmm?\n\nOh?\n"), "the list is what it is checked against");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no VLM is involved");
+
+        events.lock().unwrap().clear();
+        pipeline.play_system_message(ACKNOWLEDGEMENT);
+        {
+            let events = events.lock().unwrap();
+            assert!(matches!(&events[0], Event::Chunk(c) if c.text == "bored text"));
+            assert!(matches!(events[1], Event::SystemTtsDone));
+        }
+        // Used up, and another is made.
+        wait_until(|| ready_prompt(&pipeline, ACKNOWLEDGEMENT).is_some(), Duration::from_secs(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_acknowledgement_is_not_made_while_a_voice_turn_is_under_way() {
+        let (pipeline, _events, _calls, _hanging, _started) = gap_pipeline();
+        let mut prompts = gap_prompts(" ");
+        prompts.insert(ACKNOWLEDGEMENT.to_string(), "Hmm?".to_string());
+
+        let turn = pipeline.voice_begin();
+        pipeline.refill_gap_messages(&prompts, "be nice");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(ready_prompt(&pipeline, ACKNOWLEDGEMENT), None, "it would compete with the response");
+
+        pipeline.voice_abort(turn);
+        wait_until(|| ready_prompt(&pipeline, ACKNOWLEDGEMENT).is_some(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_acknowledgement_that_is_not_ready_is_replaced_by_the_one_played_last() {
+        let (pipeline, events, _calls, _hanging, _started) = gap_pipeline();
+        let mut prompts = gap_prompts(" ");
+        prompts.insert(ACKNOWLEDGEMENT.to_string(), "Hmm?".to_string());
+        pipeline.refill_gap_messages(&prompts, "be nice");
+        wait_until(|| ready_prompt(&pipeline, ACKNOWLEDGEMENT).is_some(), Duration::from_secs(2));
+        pipeline.play_system_message(ACKNOWLEDGEMENT);
+
+        // The next one is held back while a voice turn is under way, so this plays the last again.
+        let turn = pipeline.voice_begin();
+        events.lock().unwrap().clear();
+        pipeline.play_system_message(ACKNOWLEDGEMENT);
+        {
+            let events = events.lock().unwrap();
+            assert!(matches!(&events[0], Event::Chunk(c) if c.text == "bored text"));
+            assert!(matches!(events[1], Event::SystemTtsDone));
+        }
+        pipeline.voice_abort(turn);
+    }
+
+    #[test]
+    fn an_acknowledgement_is_one_line_of_the_list_picked_at_random() {
+        assert_eq!(pick_acknowledgement(""), None);
+        assert_eq!(pick_acknowledgement(" \n\n"), None);
+        assert_eq!(pick_acknowledgement("  Right. \n").as_deref(), Some("Right."));
+        let list = "Hmm?\nHmm.\nHuh?";
+        let picked: std::collections::HashSet<String> = (0..200).filter_map(|_| pick_acknowledgement(list)).collect();
+        assert_eq!(picked, ["Hmm?", "Hmm.", "Huh?"].iter().map(|s| s.to_string()).collect());
     }
 
     #[test]

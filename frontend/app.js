@@ -80,6 +80,7 @@ const cfgVoicePrompt     = document.getElementById("cfg-voice-prompt");
 const cfgGreetingPrompt  = document.getElementById("cfg-greeting-prompt");
 const cfgFarewellPrompt  = document.getElementById("cfg-farewell-prompt");
 const cfgLonelyPrompt    = document.getElementById("cfg-lonely-prompt");
+const cfgAcknowledgements = document.getElementById("cfg-acknowledgements");
 
 // Voice tab (settings modal)
 const cfgVoiceActivation = document.getElementById("cfg-voice-activation");
@@ -539,6 +540,7 @@ function handleMessage(data) {
       cfgGreetingPrompt.value = data.fields?.greeting_prompt ?? "";
       cfgFarewellPrompt.value = data.fields?.farewell_prompt ?? "";
       cfgLonelyPrompt.value   = data.fields?.lonely_prompt ?? "";
+      cfgAcknowledgements.value = (data.fields?.acknowledgements ?? []).join("\n");
       _updatePromptsetBtns();
       break;
 
@@ -566,6 +568,14 @@ function handleMessage(data) {
 
     case "voice_transcribing":
       setPhase("Transcribing…", "up");
+      // The user has finished speaking: say something short while that is under way. It is
+      // stored audio, played at once, and nothing in the pipeline waits for it. Nothing is
+      // said if there are no acknowledgements. Reset as the synthesis callback does, so that
+      // an earlier cancelSystemTts doesn't swallow these chunks.
+      if (running) {
+        _systemTtsCancelled = false;
+        invoke("play_system_message", { name: "acknowledgement" }).catch(() => window.systemAudioEnded?.());
+      }
       break;
 
     case "voice_transcript":
@@ -1332,6 +1342,7 @@ modalOk.addEventListener("click", () => {
       greeting_prompt: cfgGreetingPrompt.value,
       farewell_prompt: cfgFarewellPrompt.value,
       lonely_prompt:   cfgLonelyPrompt.value,
+      acknowledgements: cfgAcknowledgements.value,   // one per line; the backend splits it
     },
   })).catch(reportError);
 
@@ -1411,6 +1422,7 @@ promptsetSave.addEventListener("click", () => {
       greeting_prompt: cfgGreetingPrompt.value,
       farewell_prompt: cfgFarewellPrompt.value,
       lonely_prompt:   cfgLonelyPrompt.value,
+      acknowledgements: cfgAcknowledgements.value.split("\n").map(l => l.trim()).filter(Boolean),
     },
   })
     .then(names => handleMessage({ type: "promptsets", names }))

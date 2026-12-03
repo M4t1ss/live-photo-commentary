@@ -183,6 +183,7 @@ dependencies = [
  "cpal",
  "dbus",
  "dunce",
+ "fastrand",
  "hound",
  "image",
  "kokoro-timestamped",

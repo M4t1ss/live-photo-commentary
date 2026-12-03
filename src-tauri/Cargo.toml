@@ -55,6 +55,8 @@ tauri-plugin-opener = "2"
 # The push-to-talk hotkey, which works while the app is not in focus.
 tauri-plugin-global-shortcut = "2"
 sha2 = "0.10"
+# Which acknowledgement the avatar says next.
+fastrand = "2"
 # Voice input: microphone capture, resampling to 16 kHz, and the messages to
 # `whisper-helper`, the program that runs whisper.cpp. It is a program of its own
 # because whisper.cpp's copy of ggml and llama.cpp's are different versions, which
