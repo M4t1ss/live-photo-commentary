@@ -88,6 +88,14 @@ jobs:
           echo "CUDA_PATH=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
 
+      # llama-cpp-sys-2's build script hard-links llama.cpp's libraries into
+      # target/<profile>/ and deps/ guarded by `!dst.exists()`. On Linux those are
+      # symlinks, which dangle there, and `exists()` follows symlinks: so when the
+      # script runs again over a restored cache it panics with "File exists".
+      - name: Remove dangling library links from the restored cache (Linux)
+        if: runner.os == 'Linux'
+        run: '[ ! -d target/release ] || find target/release -maxdepth 2 -xtype l -delete'
+
       - name: Build and package the CUDA backend
         shell: bash
         run: cargo xtask package-cuda-backend dist --release
@@ -292,6 +300,12 @@ jobs:
           build_dir="${CARGO_BUILD_BUILD_DIR:-target}"
           build_dir="${build_dir//\\//}"
           for attempt in 1 2 3; do
+            # Dangling library links left by an earlier run of llama-cpp-sys-2's build
+            # script (or restored from the cache) make its next run panic with "File
+            # exists" (see the CUDA job).
+            if [ "$RUNNER_OS" = "Linux" ] && [ -d target/release ]; then
+              find target/release -maxdepth 2 -xtype l -delete
+            fi
             if cargo tauri build --features "${{ matrix.features }}" "${configs[@]}"; then
               exit 0
             fi
