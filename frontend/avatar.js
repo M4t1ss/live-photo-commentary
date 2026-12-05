@@ -526,6 +526,7 @@ function _onGreetingDone() {
   _isTalking = false;
   channelMixer.stop('greeting');
   if (_idleClips.length) channelMixer.play('idle', _idleClips);
+  window.onGreetingDone?.();
 }
 
 function _onGoodbyeDone() {
@@ -577,9 +578,11 @@ function _onWalkOutDone() {
   window.onAvatarHidden?.();
 }
 
+// Returns whether the walk-in, greeting sequence was started (and so ends with
+// window.onGreetingDone); not if the avatar is not hidden or its model is not loaded yet.
 window.startAvatar = function () {
-  if (_lifecycleState !== 'hidden') return;
-  if (!sceneModel) { _pendingStart = true; return; }
+  if (_lifecycleState !== 'hidden') return false;
+  if (!sceneModel) { _pendingStart = true; return false; }
   _lifecycleState = 'walk_in';
   sceneModel.visible = true;
 
@@ -593,6 +596,7 @@ window.startAvatar = function () {
   canvas.style.opacity = '1';
 
   channelMixer.playOnce('walk_in', _walkInClips, { onFinish: _onWalkInDone });
+  return true;
 };
 
 window.stopAvatar = function () {

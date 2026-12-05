@@ -813,7 +813,16 @@ function playNextSystemAudio() {
       systemTtsAllReceived = false;
       window.systemAudioEnded?.();
     }
-    if (!isPlaying && audioQueue.length > 0) playNext();
+    if (!isPlaying) {
+      if (audioQueue.length > 0) {
+        playNext();
+      } else if (ttsAllReceived) {
+        // The system message went in front of the last chunk of a description (playNext
+        // handed over), so nothing else will end that description: do it now, or the
+        // next screenshot is never scheduled.
+        sendSpeechEnded();
+      }
+    }
     return;
   }
   // Never over a description chunk that is already playing: stay queued;
@@ -877,11 +886,13 @@ async function takeScreenshot(voiceTurn = null) {
 // --- Controls ---
 function stopCycle() {
   if (!running) return;
-  const pendingStart = _startCycleTimer !== null;
-  if (pendingStart) {
+  // Not started on the backend yet: waiting for the greeting, or for the first screenshot.
+  const pendingStart = _startCycleTimer !== null || _awaitingGreeting;
+  if (_startCycleTimer !== null) {
     clearTimeout(_startCycleTimer);
     _startCycleTimer = null;
   }
+  _awaitingGreeting = false;
   _cycleStartPending = false;
   cancelScreenshotTimer();
   _voiceTurnActive = false;
@@ -902,26 +913,46 @@ startStopBtn.addEventListener("click", () => {
     stopCycle();
   } else {
     setRunning(true);
-    window.startAvatar?.();
+    // With a greeting, the first screenshot waits until it has been said (onGreetingDone).
+    const greetingFollows = window.startAvatar?.() === true && cfgGreetingPrompt.value.trim() !== "";
     currentFrameUrl = null;
     currentFrameEl.src = "";
     currentFrameEl.classList.add("hidden");
     prevFrameEl.src = "";
     prevFrameEl.classList.add("hidden");
     diffInfoEl.classList.add("hidden");
-    const delayMs = (currentConfig.pre_screenshot_delay ?? 2.0) * 1000;
-    setPhase("Screenshot in", "down", delayMs);
     _cycleStartPending = true;
-    _startCycleTimer = setTimeout(() => {
-      _startCycleTimer = null;
-      if (!running) { _cycleStartPending = false; return; }
-      invoke("start_cycle")
-        .finally(() => { _cycleStartPending = false; })
-        .then(takeScreenshot)
-        .catch(reportError);
-    }, delayMs);
+    if (greetingFollows) {
+      _awaitingGreeting = true;
+      setPhase("Greeting…", "up");
+    } else {
+      startCycleAfterDelay();
+    }
   }
 });
+
+// True from Play until the avatar has said its greeting, when the cycle starts.
+let _awaitingGreeting = false;
+
+window.onGreetingDone = function () {
+  if (!_awaitingGreeting) return;
+  _awaitingGreeting = false;
+  if (running) startCycleAfterDelay();
+};
+
+// Starts the cycle on the backend and takes its first screenshot, after the delay.
+function startCycleAfterDelay() {
+  const delayMs = (currentConfig.pre_screenshot_delay ?? 2.0) * 1000;
+  setPhase("Screenshot in", "down", delayMs);
+  _startCycleTimer = setTimeout(() => {
+    _startCycleTimer = null;
+    if (!running) { _cycleStartPending = false; return; }
+    invoke("start_cycle")
+      .finally(() => { _cycleStartPending = false; })
+      .then(takeScreenshot)
+      .catch(reportError);
+  }, delayMs);
+}
 
 toggleSubtitleBtn.addEventListener("click", () => {
   subtitlesVisible = !subtitlesVisible;
