@@ -88,6 +88,7 @@ pub fn run() {
                 is_wsl: screenshot::detect_wsl(),
             });
             app.manage(screensaver::ScreensaverState::default());
+            screenshot::request_screen_recording_access();
 
             gpu::init(app.handle());
             let app_state = Arc::new(state::AppState::new(app.handle())?);

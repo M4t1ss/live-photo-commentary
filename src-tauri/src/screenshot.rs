@@ -33,6 +33,29 @@ pub(crate) fn detect_wsl() -> bool {
         .unwrap_or(false)
 }
 
+/// Asks for Screen Recording access now instead of at the first capture. The
+/// app always needs it, and macOS shows its prompt only once, so it is better
+/// to have it at startup. Does nothing off macOS (other systems grant it
+/// without asking).
+#[cfg(target_os = "macos")]
+pub(crate) fn request_screen_recording_access() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    // SAFETY: an argument-less CoreGraphics call (macOS 10.15+). It returns
+    // at once, with whether access is already granted; the system prompt, if
+    // one is needed, is shown asynchronously.
+    if unsafe { CGRequestScreenCaptureAccess() } {
+        log::info!("screen recording access: granted");
+    } else {
+        log::warn!("screen recording access: not granted yet; captures fail until it is");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn request_screen_recording_access() {}
+
 fn png_to_data_url(path: &std::path::Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read failed: {e}"))?;
     use base64::Engine as _;
