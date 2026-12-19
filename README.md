@@ -1,110 +1,179 @@
-# Live Photo Commentary
+# Interactive Live Commentary Assistant
 
-A script workflow for automated live spoken commenting on photos shown on screen.
+A configurable desktop assistant that watches a region of your screen during
+slow-paced live streams — photo editing, drawing, software development — and
+provides spoken commentary through an animated 3D avatar. It combines a
+vision-language model (VLM), text-to-speech, and a VRM avatar with
+phoneme-based lip sync into a single installable application.
 
-At the moment it is configured to run image understaning via the Gemini API (available for free for now...) or use the Phi 3.5 vision-instruct model locally. Speech is generated using the Kokoro-82M model.
+Built with [Tauri 2](https://tauri.app) (Rust shell + web frontend) and a
+Python backend. The character model, voice, VLM, capture region, and all
+prompts are user-configurable through the settings panel.
 
-## Supported Models
+**Paper:** *Interactive Photography Critic Assistant for Live Streaming*
+(submitted to EACL 2027 System Demonstrations). Extends the system presented
+in [Rikters & Topić, IJCNLP-AACL 2025 System Demonstrations](https://aclanthology.org/2025.ijcnlp-demo.3/).
 
-* microsoft/Phi-3.5-vision-instruct
-	* Requires `pip install transformers<4.41 accelerate==0.30.0`
-* microsoft/Phi-4-multimodal-instruct
-	* Requires `transformers==4.51.3 peft backoff`
-	* Does not work with quanitzation, so neeeds to have **load_in_4bit** set to False  `LocalDescriber(model_id="microsoft/Phi-4-multimodal-instruct", model_kwargs={ "load_in_4bit": False })`
-* google/gemma-3-4b-it
-	* The larger versions should also run with more capable GPUs
-* Qwen/Qwen2.5-VL-3B-Instruct
-	* The larger versions should also run with more capable GPUs
-* apple/FastVLM-0.5B
-* apple/FastVLM-1.5B
-* apple/FastVLM-7B
-* Google Gemini API
-* OpenAI GPT API
+## Demo
 
-## Usage Examples
+[![Live commentary demo with animated avatar](https://img.youtube.com/vi/ol3w4FaAuZo/0.jpg)](https://www.youtube.com/watch?v=ol3w4FaAuZo)
 
-The main example is shown in the [live_photo_commentary.ipynb](https://github.com/M4t1ss/live-photo-commentary/blob/main/live_photo_commentary.ipynb) IPython notebook, which uses Gemini, uses the full screenshot does not ignore identical screenshots, keeps up to 5 previous historical responses and compresses them after more are generated, and saves output logs in the `logs` directory.
+Initial version without the animated avatar:
 
-The following is an example with running a local model, does not maintain response history, adds a 20 second delay between responses, crops the screenshot to the [bounding box](https://chayanvinayak.blogspot.com/2013/03/bounding-box-in-pilpython-image-library.html) (185,125,1440,965), and sets a difference threshold for screenshot similarity to not generate a response when the screen has not changed.
-```python
-%load_ext autoreload
-%autoreload 3
+[![Initial demo](https://img.youtube.com/vi/07sU403hMWE/0.jpg)](https://www.youtube.com/watch?v=07sU403hMWE)
 
-from live_photo_commentary.synthesizer import Synthesizer
-synthesizer = Synthesizer()
+## Installation
 
-from live_photo_commentary.local_describer import LocalDescriber
-describer = LocalDescriber(model_id="microsoft/Phi-3.5-vision-instruct", max_history_size=0)
+Pre-built installers are published with each release:
 
-from live_photo_commentary.notebook import UI
-ui = UI(describer, synthesizer, logdir='logs', extra_delay=20, 
-        screenshot_kwargs=dict(bbox=(185,125,1440,965)), difference_threshold=0.0002)
+**[⬇ Download for Windows / macOS](https://github.com/M4t1ss/live-photo-commentary/releases)**
+
+| Platform | Package |
+|----------|---------|
+| Windows  | NSIS installer (`.exe`) |
+| macOS    | `.dmg` / zip |
+| Linux    | deb / AppImage targets configured; not yet published |
+
+On first start the app downloads and initialises the selected VLM (local
+models) or asks for an API key (cloud models). Local models run on consumer
+GPUs; see the benchmark table below for expected speeds.
+
+## Features
+
+- **Any VLM, local or cloud.** Pick from a catalogue of local models
+  (Qwen3-VL, InternVL3.5, Gemma 3/4, Phi-4 multimodal, FastVLM, and more —
+  see `backend/live_photo_commentary/vlm_models.yaml`) or cloud APIs
+  (Gemini, OpenAI). The catalogue is plain YAML; add any Hugging Face
+  model ID with optional processor/generation kwargs.
+- **3D avatar with lip sync.** Any [VRM](https://vroid.com) character model
+  can be drag-and-dropped onto the window. Speech is synthesised with
+  Kokoro-82M (ONNX, timestamped), and phoneme timings drive viseme-level
+  lip sync. Emotion tags generated inline by the VLM drive facial
+  expressions and animation clips.
+- **Interaction flow.** Welcome, idle-timeout (dance), and farewell
+  sequences; the avatar walks in and out of the screen; a configurable
+  difference threshold suppresses repeated commentary when the screen has
+  not meaningfully changed.
+- **Fully configurable.** Settings tabs cover model selection, screenshot
+  capture region and delay, UI (avatar, voice, subtitle colour/position/
+  size), and every prompt (description, history compaction, welcome,
+  farewell, inactivity complaint).
+- **Slow-paced task friendly.** Designed for streams where long silences
+  are normal — the assistant fills the gap with domain-appropriate
+  commentary instead of generic chat.
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────┐
+│ Tauri shell (Rust)                                  │
+│  • window, screenshots, CUDA/flash-attn checks      │
+│  • bundles & supervises the Python backend (uv)     │
+├─────────────────────────────────────────────────────┤
+│ Frontend (web)                                      │
+│  • three.js + @pixiv/three-vrm avatar rendering     │
+│  • phoneme→viseme lip sync, subtitles, settings UI  │
+├─────────────────────────────────────────────────────┤
+│ Python backend (FastAPI + websockets)               │
+│  • VLM describers: local (transformers) & remote    │
+│    (Gemini, OpenAI)                                 │
+│  • Kokoro TTS with phoneme timestamps (misaki/ONNX) │
+│  • screenshot capture, diff threshold, history      │
+└─────────────────────────────────────────────────────┘
 ```
 
-The default system and user prompts are specifically composed for commenting *photos* takend by a *photographer*, but these can aslo be adjusted or changed as in the following example
-```python
-from live_photo_commentary.describer import DEFAULT_PROMPT, DEFAULT_ENDING, DEFAULT_FIRST_PROMPT, DEFAULT_HISTORY_PROMPT, DEFAULT_COMPACT_PROMPT
-from live_photo_commentary.local_describer import LocalDescriber
+- `src-tauri/` — Rust application shell
+- `frontend/` — avatar rendering, lip sync, subtitles, settings
+- `backend/` — Python package `live_photo_commentary` (VLM describers,
+  TTS synthesizers, screenshot pipeline, prompts)
 
-prompt = DEFAULT_PROMPT.replace('photographer', 'artist').replace('photo', 'artwork')
-describer = LocalDescriber(model_id="microsoft/Phi-3.5-vision-instruct", prompt=prompt, system_prompt=DEFAULT_SYSTEM_PROMPT, ending=DEFAULT_ENDING, first_prompt=DEFAULT_FIRST_PROMPT,history_prompt=DEFAULT_HISTORY_PROMPT, compact_prompt=DEFAULT_COMPACT_PROMPT)
+### Development
+
+Requires Rust, Node (for the frontend assets), and Python 3.12 with [uv](https://docs.astral.sh/uv/).
+
+```bash
+# backend
+cd backend && uv sync
+
+# run in development (from src-tauri/)
+cargo tauri dev
 ```
 
-## Example Videos
+## Evaluation: photography critique benchmark
 
-Recent example with an animated avatar.
+As part of the accompanying paper we built **FroKnows Photo Critiques**, a
+dataset of 141 expert photo-critique moments (image frame + transcribed
+commentary) from 14 episodes of a YouTube photography-review series, and
+evaluated six VLMs on generating critiques for the frames, under two prompt
+variants: a neutral *professional photographer* prompt (**Pro**) and a
+persona prompt imitating the channel's critic (**Fro**).
 
-[![IMAGE ALT TEXT HERE](https://img.youtube.com/vi/ol3w4FaAuZo/0.jpg)](https://www.youtube.com/watch?v=ol3w4FaAuZo)
+Results (141 records per cell; ROUGE-L F1 and BERTScore F1; Δ = Fro − Pro):
 
-Initial example without an animated avatar.
+| Model | Summary ROUGE-L Pro→Fro | Commentary ROUGE-L Pro→Fro | Commentary BERTScore Pro→Fro |
+|---|---|---|---|
+| Gemini 3.5 Flash Lite | 20.7 → 17.1 (−3.6) | 13.3 → 14.2 (+0.9) | 47.8 → 50.1 (+2.3) |
+| GPT-5.6 Luna | 21.5 → 19.3 (−2.2) | 12.8 → 14.3 (+1.5) | 46.9 → 49.0 (+2.1) |
+| InternVL3.5-8B | 18.8 → 16.7 (−2.1) | 12.5 → 13.2 (+0.7) | 49.0 → 49.5 (+0.5) |
+| Qwen3-VL-8B | 17.4 → 17.0 (−0.4) | 12.4 → 13.2 (+0.8) | 48.1 → 48.4 (+0.3) |
+| Gemma-4 E4B | 17.8 → 15.7 (−2.1) | 11.8 → 13.0 (+1.1) | 48.1 → 50.1 (+2.0) |
+| FastVLM-7B | 19.5 → 18.2 (−1.3) | 13.8 → 13.0 (−0.8) | 49.4 → 46.8 (−2.6) |
 
-[![IMAGE ALT TEXT HERE](https://img.youtube.com/vi/07sU403hMWE/0.jpg)](https://www.youtube.com/watch?v=07sU403hMWE)
+Takeaways:
 
-## Speed And Compatibility Tests
+- Open-weight models are competitive with frontier API models on this
+  domain-specific task — relevant for a streaming assistant that should run
+  on consumer hardware.
+- The persona prompt improves commentary-style similarity (longer, more
+  conversational output) at the cost of summary-style similarity; FastVLM-7B
+  is the only model that degrades on both commentary metrics.
+- Absolute ROUGE-L scores are low (~12–14): surface-form overlap with one
+  critic's transcripts is a weak proxy for critique quality. See the paper
+  for topic-coverage and sentiment-alignment results and their caveats.
 
-The following table shows results in total seconds from testing the description generation on several selected consumer devices. The cases with a `-` denote unsuccesful runs for the specific device and model configuration.
+Evaluation code and the dataset are being prepared for release alongside
+the paper's camera-ready version; the dataset is currently available on
+request (private Hugging Face repository).
 
-| Model           	| Phi-3.5 	|  Phi-4  	|  Gemma 	|        	| Qwen2.5-VL 	|       	|       	| FastVLM 	|       	|
-|-----------------	|--------:	|--------:	|-------:	|-------:	|-----------:	|------:	|------:	|--------:	|------:	|
-| Size            	|    4.2B 	|    5.6B 	|     4B 	|    12B 	|         3B 	|    7B 	|  0.5B 	|    1.5B 	|    7B 	|
-| RTX 3090        	|    9.77 	|   14.19 	|  25.93 	|  31.37 	|       9.91 	| 10.24 	|  9.06 	|   11.35 	| 12.11 	|
-| GTX 1650 Laptop 	|  110.97 	|       - 	| 548.28 	|      - 	|     247.21 	|     - 	| 13.68 	|       - 	|     - 	|
-| RTX 3070 Laptop 	|   10.95 	| 1360.62 	|  25.53 	| 421.02 	|      12.41 	| 12.38 	|  6.74 	|    8.37 	| 12.93 	|
-| RTX 4070 Laptop 	|   13.58 	| 1270.20 	|  34.56 	| 510.24 	|      19.33 	| 32.87 	| 10.98 	|   16.00 	| 25.78 	|
-| RTX 4090 Laptop 	|   10.00 	|   11.03 	|  25.15 	|  32.22 	|      11.11 	| 10.56 	|  8.69 	|   11.64 	| 11.89 	|
-| M3 Pro 18GB     	|  103.43 	|       - 	|  38.34 	|      - 	|      20.67 	|     - 	|  7.32 	|   12.87 	|     - 	|
-| Average         	|   43.12 	|  664.01 	| 116.30 	| 248.72 	|      53.44 	| 16.51 	|  9.41 	|   12.04 	| 15.68 	|
+## Speed on consumer hardware
 
-The different models also tend to generate outputs in different lengths
+Description-generation time in seconds per screenshot (from the paper's
+system evaluation; `-` = unsuccessful run):
 
-|            	|         	| 1 Image 	| 2 Images 	|
-|------------	| -------:	|:-------:	|:--------:	|
-| Phi-3.5    	| 4.2B    	|   363.1 	|    630.9 	|
-| Phi-4      	| 5.6B    	|   482.2 	|    659.1 	|
-| Gemma      	| 4B      	|   537.3 	|    727.1 	|
-|            	| 12B     	|   431.9 	|    474.6 	|
-| Qwen2.5-VL 	| 3B      	|   457.6 	|    598.5 	|
-|            	| 7B      	|   407.4 	|    639.9 	|
-|            	| 0.5B    	|   685.9 	|    779.0 	|
-| FastVLM    	| 1.5B    	|   706.1 	|    891.5 	|
-|            	| 7B      	|   668.0 	|    788.7 	|
-|            	| Average 	|   526.6 	|    687.7 	|
+| Model | Size | RTX 3090 | GTX 1650 Laptop | RTX 3070 Laptop | RTX 4070 Laptop | RTX 4090 Laptop | M3 Pro 18GB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Phi-3.5-vision | 4.2B | 9.8 | 111.0 | 11.0 | 13.6 | 10.0 | 103.4 |
+| Gemma-3 | 4B | 25.9 | 548.3 | 25.5 | 34.6 | 25.2 | 38.3 |
+| Qwen2.5-VL | 3B | 9.9 | 247.2 | 12.4 | 19.3 | 11.1 | 20.7 |
+| Qwen2.5-VL | 7B | 10.2 | – | 12.4 | 32.9 | 10.6 | – |
+| FastVLM | 0.5B | 9.1 | 13.7 | 6.7 | 11.0 | 8.7 | 7.3 |
+| FastVLM | 1.5B | 11.4 | – | 8.4 | 16.0 | 11.6 | 12.9 |
+| FastVLM | 7B | 12.1 | – | 12.9 | 25.8 | 11.9 | – |
 
-There is also considerable overlap sometimes between the last outputs, especially for smaller models when using history.
+(Phi-4-multimodal and Gemma-3-12B rows omitted for space; see the paper for
+the full table. 4-bit quantisation substantially changes these numbers.)
 
-|            	|                	| History 0 	|        	| History 1 	|        	| History 5 	|        	|
-|------------	|---------------:	|----------:	|-------:	|----------:	|-------:	|----------:	|-------:	|
-| Model      	|           Size 	|    tok    	|   chr  	|    tok    	|   chr  	|    tok    	|   chr  	|
-| Phi-3.5    	|           4.2B 	|   58.22%  	|  8.77% 	|   90.93%  	| 63.01% 	|   89.47%  	| 43.23% 	|
-| Phi-4      	|           5.6B 	|   57.29%  	|  7.08% 	|   96.10%  	| 85.32% 	|   96.10%  	| 54.88% 	|
-| Gemma      	|             4B 	|   54.65%  	| 11.28% 	|   76.63%  	| 23.33% 	|   69.97%  	| 23.06% 	|
-|            	|            12B 	|   50.15%  	| 10.68% 	|   54.17%  	| 11.75% 	|   45.66%  	| 10.69% 	|
-| Qwen2.5-VL 	|             3B 	|   51.54%  	|  7.03% 	|   89.52%  	| 50.77% 	|   79.77%  	| 54.38% 	|
-|            	|             7B 	|   48.98%  	|  7.65% 	|   50.65%  	|  7.47% 	|   51.33%  	|  7.70% 	|
-| FastVLM    	|           0.5B 	|   56.76%  	| 10.20% 	|   88.54%  	| 42.77% 	|   87.45%  	| 51.12% 	|
-|            	|           1.5B 	|   58.87%  	|  9.52% 	|   96.46%  	| 62.42% 	|   98.24%  	| 64.70% 	|
-|            	|             7B 	|   57.31%  	|  7.86% 	|   94.90%  	| 26.79% 	|   90.52%  	| 27.40% 	|
-| Gemini     	| 2.5-flash-lite 	|   36.50%  	|  7.32% 	|   40.76%  	|  8.39% 	|   41.67%  	|  6.21% 	|
-| GPT        	|        4o-mini 	|   44.72%  	| 11.21% 	|   49.67%  	| 10.34% 	|   49.89%  	| 10.74% 	|
+## License
 
+MIT — see [LICENSE](LICENSE).
 
+## Citation
+
+If you use this system, please cite the foundation demo paper:
+
+```bibtex
+@inproceedings{rikters2025commentator,
+  title     = {Real-time Commentator Assistant for Photo Editing Live Streaming},
+  author    = {Rikters, Mat{\=i}ss and Topi{\'c}, Goran},
+  booktitle = {Proceedings of the 14th International Joint Conference on
+               Natural Language Processing and the 4th Conference of the
+               Asia-Pacific Chapter of the Association for Computational
+               Linguistics: System Demonstrations},
+  year      = {2025},
+  url       = {https://aclanthology.org/2025.ijcnlp-demo.3/}
+}
+```
+
+The photography-critique extension paper (EACL 2027 System Demonstrations
+submission) builds on this work; its BibTeX entry will be added upon
+publication.
