@@ -10,10 +10,6 @@ Built with [Tauri 2](https://tauri.app) (Rust shell + web frontend) and a
 Python backend. The character model, voice, VLM, capture region, and all
 prompts are user-configurable through the settings panel.
 
-**Paper:** *Interactive Photography Critic Assistant for Live Streaming*
-(submitted to EACL 2027 System Demonstrations). Extends the system presented
-in [Rikters & Topić, IJCNLP-AACL 2025 System Demonstrations](https://aclanthology.org/2025.ijcnlp-demo.3/).
-
 ## Demo
 
 [![Live commentary demo with animated avatar](https://img.youtube.com/vi/ol3w4FaAuZo/0.jpg)](https://www.youtube.com/watch?v=ol3w4FaAuZo)
@@ -156,24 +152,3 @@ the full table. 4-bit quantisation substantially changes these numbers.)
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Citation
-
-If you use this system, please cite the foundation demo paper:
-
-```bibtex
-@inproceedings{rikters2025commentator,
-  title     = {Real-time Commentator Assistant for Photo Editing Live Streaming},
-  author    = {Rikters, Mat{\=i}ss and Topi{\'c}, Goran},
-  booktitle = {Proceedings of the 14th International Joint Conference on
-               Natural Language Processing and the 4th Conference of the
-               Asia-Pacific Chapter of the Association for Computational
-               Linguistics: System Demonstrations},
-  year      = {2025},
-  url       = {https://aclanthology.org/2025.ijcnlp-demo.3/}
-}
-```
-
-The photography-critique extension paper (EACL 2027 System Demonstrations
-submission) builds on this work; its BibTeX entry will be added upon
-publication.
