@@ -97,7 +97,7 @@ cargo tauri dev
 
 ## Evaluation: photography critique benchmark
 
-As part of the accompanying paper we built **FroKnows Photo Critiques**, a
+We built **FroKnows Photo Critiques**, a
 dataset of 141 expert photo-critique moments (image frame + transcribed
 commentary) from 14 episodes of a YouTube photography-review series, and
 evaluated six VLMs on generating critiques for the frames, under two prompt
@@ -124,17 +124,17 @@ Takeaways:
   conversational output) at the cost of summary-style similarity; FastVLM-7B
   is the only model that degrades on both commentary metrics.
 - Absolute ROUGE-L scores are low (~12–14): surface-form overlap with one
-  critic's transcripts is a weak proxy for critique quality. See the paper
-  for topic-coverage and sentiment-alignment results and their caveats.
+  critic's transcripts is a weak proxy for critique quality. Topic-coverage
+  and sentiment-alignment results are available in the benchmark repository.
 
-Evaluation code and the dataset are being prepared for release alongside
-the paper's camera-ready version; the dataset is currently available on
-request (private Hugging Face repository).
+Evaluation code and the dataset are being prepared for public release;
+the dataset is currently available on request (private Hugging Face
+repository).
 
 ## Speed on consumer hardware
 
-Description-generation time in seconds per screenshot (from the paper's
-system evaluation; `-` = unsuccessful run):
+Description-generation time in seconds per screenshot (`-` = unsuccessful
+run):
 
 | Model | Size | RTX 3090 | GTX 1650 Laptop | RTX 3070 Laptop | RTX 4070 Laptop | RTX 4090 Laptop | M3 Pro 18GB |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -146,8 +146,8 @@ system evaluation; `-` = unsuccessful run):
 | FastVLM | 1.5B | 11.4 | – | 8.4 | 16.0 | 11.6 | 12.9 |
 | FastVLM | 7B | 12.1 | – | 12.9 | 25.8 | 11.9 | – |
 
-(Phi-4-multimodal and Gemma-3-12B rows omitted for space; see the paper for
-the full table. 4-bit quantisation substantially changes these numbers.)
+(Phi-4-multimodal and Gemma-3-12B rows omitted for space. 4-bit
+quantisation substantially changes these numbers.)
 
 ## License
 
